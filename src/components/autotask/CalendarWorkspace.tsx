@@ -1,3 +1,4 @@
+import { autotaskFetch } from "../../lib/autotask/api";
 import { useState, useEffect, useMemo, useRef } from "react";
 import {
   ChevronLeft,
@@ -20,19 +21,20 @@ import {
   CheckSquare2,
 } from "lucide-react";
 import type { AutotaskUser } from "../../lib/autotask/auth";
-import { signOut } from "../../lib/autotask/auth";
-import { getNvidiaModel, getOpencodeModel } from "../../lib/autotask/settings";
+import { getSessionToken, signOut } from "../../lib/autotask/auth";
+import { getNvidiaModel } from "../../lib/autotask/settings";
 import {
   getTasks,
   deleteTask,
   startBackgroundRunner,
+  syncTasksWithServer,
   type AutoTask,
 } from "../../lib/autotask/scheduler";
 import { initNotifications } from "../../lib/autotask/notifications";
 import { TaskCreateModal } from "./TaskCreateModal";
 import { TaskResultPageView } from "./TaskResultPageView";
 import { NvidiaSetupModal } from "./NvidiaSetupModal";
-import { OpencodeSetupModal } from "./OpencodeSetupModal";
+import { readGoogleCalendarCallback } from "./GoogleCalendarConnector";
 import { ConnectorsModal } from "./ConnectorsModal";
 import { TodayTasksView } from "./TodayTasksView";
 
@@ -59,8 +61,7 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
 
   const [tasks, setTasks] = useState<AutoTask[]>([]);
   const [isNvidiaModalOpen, setIsNvidiaModalOpen] = useState(false);
-  const [isOpencodeModalOpen, setIsOpencodeModalOpen] = useState(false);
-  const [isConnectorsOpen, setIsConnectorsOpen] = useState(false);
+  const [isConnectorsOpen, setIsConnectorsOpen] = useState(() => Boolean(readGoogleCalendarCallback()));
   const [isEngineMenuOpen, setIsEngineMenuOpen] = useState(false);
 
   // Task creation state
@@ -140,6 +141,48 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
     });
     return () => stopRunner();
   }, []);
+
+  useEffect(() => {
+    const token = getSessionToken();
+    if (!token) return;
+    const controller = new AbortController();
+    let refreshing = false;
+
+    const refreshCalendar = async () => {
+      if (refreshing || document.visibilityState === "hidden") return;
+      refreshing = true;
+      try {
+        const response = await autotaskFetch("/api/autotask/google-calendar/refresh", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
+        });
+        if (!response.ok || controller.signal.aborted) return;
+        const data = await response.json();
+        if ((data.briefingsScheduled || data.briefingsRemoved) && getSessionToken() === token) {
+          const updated = await syncTasksWithServer();
+          if (controller.signal.aborted || getSessionToken() !== token) return;
+          setTasks(updated);
+          setSelectedTask((task) => task && updated.some(({ id }) => id === task.id) ? task : null);
+        }
+      } catch {
+        // The next refresh can retry without interrupting the calendar.
+      } finally {
+        refreshing = false;
+      }
+    };
+
+    void refreshCalendar();
+    const interval = window.setInterval(() => void refreshCalendar(), 60_000);
+    window.addEventListener("focus", refreshCalendar);
+    document.addEventListener("visibilitychange", refreshCalendar);
+    return () => {
+      controller.abort();
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refreshCalendar);
+      document.removeEventListener("visibilitychange", refreshCalendar);
+    };
+  }, [user.id]);
 
   // Navigation handlers
   const handlePrev = () => {
@@ -281,7 +324,7 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
   if (selectedTask) {
     return (
       <TaskResultPageView
-        task={selectedTask}
+        task={tasks.find((task) => task.id === selectedTask.id) ?? selectedTask}
         onBack={handleCloseDetailModal}
         onDelete={(id) => {
           deleteTask(id);
@@ -478,7 +521,7 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
 
               {/* Download Mobile APK Button */}
               <a
-                href="/autotask.apk"
+                href="/autotask.apk?v=1.2"
                 download="AutoTask.apk"
                 className="flex items-center gap-1.5 p-1.5 sm:py-1.5 sm:px-2.5 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-[11px] sm:text-xs font-semibold text-sky-700 transition"
                 title="Download Android APK"
@@ -510,15 +553,6 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
                   <span className="hidden xl:inline">{getNvidiaModel().split("/").pop()}</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setIsOpencodeModalOpen(true)}
-                  className="flex items-center gap-1 py-1.5 px-2 rounded-xl border border-purple-200 bg-purple-50 hover:bg-purple-100 text-xs font-semibold text-purple-800 transition"
-                  title="Configure OpenCode Engine"
-                >
-                  <Code2 className="size-3.5 text-purple-600" />
-                  <span className="hidden xl:inline">{getOpencodeModel().split("/").pop()}</span>
-                </button>
               </div>
 
               {/* User Sign Out */}
@@ -997,25 +1031,6 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
                 <ChevronRight className="size-4 text-slate-400" />
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setIsEngineMenuOpen(false);
-                  setIsOpencodeModalOpen(true);
-                }}
-                className="w-full p-3.5 rounded-2xl bg-slate-50 hover:bg-purple-50/60 border border-slate-200 hover:border-purple-200 flex items-center justify-between transition text-left"
-              >
-                <div className="flex items-center gap-3">
-                  <div className="size-10 rounded-xl bg-purple-100 border border-purple-200 flex items-center justify-center text-purple-700">
-                    <Code2 className="size-5" />
-                  </div>
-                  <div>
-                    <div className="font-bold text-sm text-slate-900">OpenCode Engine</div>
-                    <div className="text-[11px] text-slate-500">{getOpencodeModel().split("/").pop()}</div>
-                  </div>
-                </div>
-                <ChevronRight className="size-4 text-slate-400" />
-              </button>
             </div>
 
             <button
@@ -1049,19 +1064,15 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
         onSaved={() => setIsNvidiaModalOpen(false)}
       />
 
-      {/* OpenCode Settings Modal */}
-      <OpencodeSetupModal
-        isOpen={isOpencodeModalOpen}
-        onClose={() => setIsOpencodeModalOpen(false)}
-        onSaved={() => setIsOpencodeModalOpen(false)}
-      />
-
       {/* Connectors Panel Modal */}
       <ConnectorsModal
         isOpen={isConnectorsOpen}
         onClose={() => setIsConnectorsOpen(false)}
+        onSignInAgain={() => {
+          signOut();
+          onSignOut();
+        }}
         onOpenNvidiaModal={() => setIsNvidiaModalOpen(true)}
-        onOpenOpencodeModal={() => setIsOpencodeModalOpen(true)}
       />
     </div>
   );

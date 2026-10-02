@@ -576,7 +576,7 @@ export function TodayTasksView({
                 </h3>
                 <p className="text-xs text-slate-500 max-w-sm mx-auto">
                   {activeTab === "today"
-                    ? "Schedule an autonomous research briefing with NVIDIA NIM or OpenCode for any time today."
+                    ? "Schedule an autonomous research briefing with NVIDIA NIM for any time today."
                     : activeTab === "previous"
                     ? "Select another day above or check Today's tasks."
                     : "Create a future task or recurring daily briefing."}

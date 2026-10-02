@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { startAutotaskWorker } from "./server/routes/autotask.ts";
 import { handleAutotaskRequest } from "./server/autotask-middleware.ts";
 
 const { version } = JSON.parse(
@@ -13,6 +14,8 @@ function autotaskPlugin(): Plugin {
   return {
     name: "autotask-middleware",
     configureServer(server) {
+      const stopWorker = startAutotaskWorker();
+      server.httpServer?.once("close", stopWorker);
       server.middlewares.use(async (req, res, next) => {
         const url = (req.url || "").split("?")[0];
         if (url?.startsWith("/api/autotask/")) {

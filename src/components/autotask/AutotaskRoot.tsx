@@ -1,14 +1,12 @@
 import { useState, useEffect } from "react";
 import { getCurrentUser, restoreSession, type AutotaskUser } from "../../lib/autotask/auth";
-import { getNvidiaApiKey, syncSettingsFromServer } from "../../lib/autotask/settings";
+import { syncSettingsFromServer } from "../../lib/autotask/settings";
 import { AuthGate } from "./AuthGate";
-import { NvidiaSetupModal } from "./NvidiaSetupModal";
 import { CalendarWorkspace } from "./CalendarWorkspace";
 import { Loader2 } from "lucide-react";
 
 export function AutotaskRoot() {
   const [currentUser, setCurrentUser] = useState<AutotaskUser | null>(() => getCurrentUser());
-  const [hasNvidiaKey, setHasNvidiaKey] = useState<boolean>(() => Boolean(getNvidiaApiKey()));
   const [isInitializing, setIsInitializing] = useState<boolean>(true);
 
   useEffect(() => {
@@ -23,8 +21,6 @@ export function AutotaskRoot() {
         if (user) {
           // Sync cloud settings from MongoDB
           await syncSettingsFromServer();
-          if (!mounted) return;
-          setHasNvidiaKey(Boolean(getNvidiaApiKey()));
         }
       } finally {
         if (mounted) {
@@ -44,7 +40,6 @@ export function AutotaskRoot() {
     setCurrentUser(user);
     // Sync settings in case another device saved them
     await syncSettingsFromServer();
-    setHasNvidiaKey(Boolean(getNvidiaApiKey()));
   };
 
   // Initial session & settings loading state
@@ -62,18 +57,7 @@ export function AutotaskRoot() {
     return <AuthGate onAuthenticated={handleAuthenticated} />;
   }
 
-  // 2. NVIDIA API Key onboarding gate (only shown if no key is saved in MongoDB for this account)
-  if (!hasNvidiaKey) {
-    return (
-      <NvidiaSetupModal
-        isOpen={true}
-        canClose={false}
-        onSaved={() => setHasNvidiaKey(true)}
-      />
-    );
-  }
-
-  // 3. Main Calendar & Connectors Workspace
+  // 2. Main Calendar & Connectors Workspace (Default API key is used from .env on server)
   return (
     <CalendarWorkspace
       user={currentUser}

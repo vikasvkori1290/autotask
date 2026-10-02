@@ -1,32 +1,11 @@
-import { MongoClient, type Db } from "mongodb";
+import { MongoClient, MongoServerError, type Db } from "mongodb";
+import { initializeAutotaskSchema } from "./autotask-schema.ts";
 import { scryptSync, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 
-// Load .env from project root into process.env (server-side only)
-try {
-  const envPath = resolve(process.cwd(), ".env");
-  if (existsSync(envPath)) {
-    const envContent = readFileSync(envPath, "utf-8");
-    for (const line of envContent.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const eqIdx = trimmed.indexOf("=");
-      if (eqIdx === -1) continue;
-      const key = trimmed.slice(0, eqIdx).trim();
-      let val = trimmed.slice(eqIdx + 1).trim();
-      // Strip surrounding quotes
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      }
-      if (!process.env[key]) {
-        process.env[key] = val;
-      }
-    }
-  }
-} catch {
-  // silently ignore .env loading errors
-}
+const envPath = resolve(process.cwd(), ".env");
+if (!process.env.AUTOTASK_DATA_DIR && existsSync(envPath)) process.loadEnvFile(envPath);
 
 export interface DbUser {
   id: string;
@@ -80,513 +59,268 @@ export interface DbTask {
   notifiedDelivered?: boolean;
   retryCount?: number;
   nextRetryAt?: number;
+  googleCalendarEventId?: string;
+  googleCalendarRemovedAt?: number;
 }
 
 export interface DbUserSettings {
   userId: string;
   nvidiaApiKey?: string;
   nvidiaModel?: string;
-  opencodeApiKey?: string;
-  opencodeModel?: string;
-  opencodeEndpoint?: string;
-  opencodeRunner?: string;
   updatedAt: number;
 }
 
-const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
-const FALLBACK_DIR = isServerless ? join("/tmp", ".data") : join(process.cwd(), ".data");
-const FALLBACK_FILE = join(FALLBACK_DIR, "autotask-db.json");
 
-interface FallbackDb {
-  users: DbUser[];
-  sessions: DbSession[];
-  tasks: DbTask[];
-  settings?: DbUserSettings[];
-}
-
-function loadFallbackDb(): FallbackDb {
-  try {
-    if (existsSync(FALLBACK_FILE)) {
-      const data = JSON.parse(readFileSync(FALLBACK_FILE, "utf-8"));
-      return {
-        users: data.users || [],
-        sessions: data.sessions || [],
-        tasks: data.tasks || [],
-        settings: data.settings || [],
-      };
-    }
-  } catch (err) {
-    console.error("[Autotask DB] Error loading fallback DB:", err);
-  }
-  return { users: [], sessions: [], tasks: [], settings: [] };
-}
-
-function saveFallbackDb(db: FallbackDb): void {
-  try {
-    if (!existsSync(FALLBACK_DIR)) {
-      mkdirSync(FALLBACK_DIR, { recursive: true });
-    }
-    writeFileSync(FALLBACK_FILE, JSON.stringify(db, null, 2), "utf-8");
-  } catch (err) {
-    console.error("[Autotask DB] Error saving fallback DB:", err);
-  }
-}
+const RESEARCH_LEASE_MS = 90_000;
+const RETRY_CONNECTION_MS = 15_000;
 
 class AutotaskDatabase {
-  private client: MongoClient | null = null;
   private db: Db | null = null;
-  private isConnected = false;
   private connectPromise: Promise<boolean> | null = null;
   private lastError: string | null = null;
-  private fallbackMemory: FallbackDb = loadFallbackDb();
-  private mongoUri: string = process.env.MONGODB_URI || process.env.MONGO_URI || "mongodb://127.0.0.1:27017/autotask";
+  private retryConnectionAt = 0;
 
   public async connect(): Promise<boolean> {
-    if (this.isConnected && this.db) return true;
+    if (this.db) return true;
     if (this.connectPromise) return this.connectPromise;
+    const uri = process.env.MONGODB_URI?.trim();
+    if (!uri) {
+      this.lastError = "MONGODB_URI is not configured.";
+      return false;
+    }
+    if (Date.now() < this.retryConnectionAt) return false;
 
-    this.connectPromise = (async () => {
-      try {
-        console.log(`[Autotask DB] Connecting to MongoDB at: ${this.mongoUri.replace(/:([^:@]{4})[^:@]*@/, ":****@")}`);
-        this.client = new MongoClient(this.mongoUri, {
-          serverSelectionTimeoutMS: 8000,
-          connectTimeoutMS: 8000,
-        });
-
-        await this.client.connect();
-        this.db = this.client.db();
-        this.isConnected = true;
-        this.lastError = null;
-        console.log("[Autotask DB] Successfully connected to MongoDB!");
-
-        // Ensure indexes (catch errors so they don't break operation)
-        await Promise.allSettled([
-          this.db.collection("users").createIndex({ email: 1 }, { unique: true }),
-          this.db.collection("sessions").createIndex({ token: 1 }, { unique: true }),
-          this.db.collection("tasks").createIndex({ userId: 1 }),
-          this.db.collection("tasks").createIndex({ id: 1 }, { unique: true }),
-          this.db.collection("user_settings").createIndex({ userId: 1 }, { unique: true }),
-        ]);
-
-        // Migrate any fallback users to MongoDB if newly connected
-        if (this.fallbackMemory.users.length > 0) {
-          for (const u of this.fallbackMemory.users) {
-            await this.db.collection("users").updateOne(
-              { email: u.email },
-              { $setOnInsert: u },
-              { upsert: true }
-            ).catch(() => {});
-          }
-        }
-
-        return true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.lastError = msg;
-        console.warn(`[Autotask DB] MongoDB connection not established (${msg}). Using persistent local database fallback.`);
-        this.isConnected = false;
-        this.connectPromise = null;
-        return false;
-      }
-    })();
-
+    this.connectPromise = this.open(uri).finally(() => { this.connectPromise = null; });
     return this.connectPromise;
   }
 
-  public async ensureConnected(): Promise<boolean> {
-    if (this.isConnected && this.db) return true;
-    return this.connect();
+  private async open(uri: string): Promise<boolean> {
+    let client: MongoClient | undefined;
+    let connecting = true;
+    try {
+      client = new MongoClient(uri, {
+        serverSelectionTimeoutMS: 6_000,
+        connectTimeoutMS: 6_000,
+        ignoreUndefined: true,
+      });
+      await client.connect();
+      connecting = false;
+      const namesDatabase = /^mongodb(?:\+srv)?:\/\/[^/?]+\/[^?]+/i.test(uri);
+      const db = namesDatabase ? client.db() : client.db("autotask");
+      await initializeAutotaskSchema(db);
+      this.db = db;
+      this.lastError = null;
+      return true;
+    } catch (error) {
+      await client?.close().catch(() => {});
+      this.retryConnectionAt = Date.now() + RETRY_CONNECTION_MS;
+      const failure = error instanceof Error ? error.message : "";
+      this.lastError = !connecting
+        ? "MongoDB schema setup failed. Check collection permissions and existing indexes."
+        : /querySrv|ENOTFOUND|EAI_AGAIN/i.test(failure)
+          ? "MongoDB DNS lookup failed. Check the hostname in MONGODB_URI and the server's DNS."
+          : "MongoDB connection failed. Check MONGODB_URI and server network access.";
+      console.warn("[AutoTask DB]", this.lastError);
+      return false;
+    }
   }
 
   public getStatus() {
     return {
-      connected: this.isConnected,
-      mode: this.isConnected ? "mongodb" : "persistent_local",
-      uri: this.mongoUri.replace(/:([^:@]{4})[^:@]*@/, ":****@"),
-      lastError: this.lastError || undefined,
+      connected: Boolean(this.db),
+      mode: "mongodb" as const,
+      lastError: this.lastError ?? undefined,
     };
+  }
+
+  private async database(): Promise<Db> {
+    if (!await this.connect() || !this.db) {
+      throw new Error(this.lastError ?? "MongoDB is unavailable.");
+    }
+    return this.db;
   }
 
   public hashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
     const salt = existingSalt || randomBytes(16).toString("hex");
-    const derivedKey = scryptSync(password, salt, 32);
-    return { hash: derivedKey.toString("hex"), salt };
+    return { hash: scryptSync(password, salt, 32).toString("hex"), salt };
   }
 
   public verifyPassword(password: string, hash: string, salt: string): boolean {
-    const derivedKey = scryptSync(password, salt, 32);
-    const storedHashBuffer = Buffer.from(hash, "hex");
-    return timingSafeEqual(derivedKey, storedHashBuffer);
+    const expected = Buffer.from(hash, "hex");
+    return expected.length === 32 && timingSafeEqual(scryptSync(password, salt, 32), expected);
   }
 
   public async findUserByEmail(email: string): Promise<DbUser | null> {
-    await this.ensureConnected();
-    const cleanEmail = email.trim().toLowerCase();
-    if (this.isConnected && this.db) {
-      try {
-        const doc = await this.db.collection<DbUser>("users").findOne({ email: cleanEmail });
-        if (doc) return doc;
-      } catch (err) {
-        console.error("[Autotask DB] findUserByEmail error:", err);
-      }
-    }
-    this.fallbackMemory = loadFallbackDb();
-    return this.fallbackMemory.users.find((u) => u.email === cleanEmail) || null;
+    const db = await this.database();
+    const normalized = email.trim().toLowerCase();
+    const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return db.collection<DbUser>("users").findOne({ email: { $regex: new RegExp(`^${escaped}$`, "i") } });
   }
 
   public async createUser(name: string, email: string, passwordHash: string, salt: string): Promise<DbUser> {
-    await this.ensureConnected();
-    const cleanEmail = email.trim().toLowerCase();
-    const newUser: DbUser = {
-      id: "usr_" + randomBytes(6).toString("hex"),
-      name: name.trim(),
-      email: cleanEmail,
-      passwordHash,
-      salt,
-      createdAt: Date.now(),
+    const db = await this.database();
+    const user: DbUser = {
+      id: "usr_" + randomBytes(6).toString("hex"), name: name.trim(), email: email.trim().toLowerCase(),
+      passwordHash, salt, createdAt: Date.now(),
     };
-
-    if (this.isConnected && this.db) {
-      try {
-        await this.db.collection("users").insertOne(newUser);
-      } catch (err) {
-        console.error("[Autotask DB] createUser error in mongo:", err);
-      }
-    }
-
-    this.fallbackMemory = loadFallbackDb();
-    this.fallbackMemory.users = this.fallbackMemory.users.filter((u) => u.email !== cleanEmail);
-    this.fallbackMemory.users.push(newUser);
-    saveFallbackDb(this.fallbackMemory);
-
-    return newUser;
+    await db.collection<DbUser>("users").insertOne(user);
+    return user;
   }
 
   public async createSession(userId: string, email: string): Promise<string> {
-    await this.ensureConnected();
+    const db = await this.database();
     const token = randomBytes(32).toString("hex");
-    const session: DbSession = {
-      token,
-      userId,
-      email: email.trim().toLowerCase(),
-      createdAt: Date.now(),
-      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000, // 30 days
-    };
-
-    if (this.isConnected && this.db) {
-      try {
-        await this.db.collection("sessions").insertOne(session);
-      } catch (err) {
-        console.error("[Autotask DB] createSession error in mongo:", err);
-      }
-    }
-
-    this.fallbackMemory = loadFallbackDb();
-    this.fallbackMemory.sessions.push(session);
-    saveFallbackDb(this.fallbackMemory);
-
+    const createdAt = Date.now();
+    const expiresAt = createdAt + 30 * 24 * 60 * 60 * 1_000;
+    await db.collection<DbSession & { deleteAt: Date }>("sessions").insertOne({
+      token, userId, email: email.trim().toLowerCase(), createdAt, expiresAt, deleteAt: new Date(expiresAt),
+    });
     return token;
   }
 
   public async validateSession(token: string): Promise<DbUser | null> {
     if (!token) return null;
-    await this.ensureConnected();
-
-    let session: DbSession | null = null;
-    if (this.isConnected && this.db) {
-      try {
-        session = await this.db.collection<DbSession>("sessions").findOne({ token });
-      } catch (err) {
-        console.error("[Autotask DB] validateSession error in mongo:", err);
-      }
-    }
-
-    if (!session) {
-      this.fallbackMemory = loadFallbackDb();
-      session = this.fallbackMemory.sessions.find((s) => s.token === token) || null;
-    }
-
-    if (!session || session.expiresAt < Date.now()) {
-      return null;
-    }
-
-    return this.findUserByEmail(session.email);
+    const db = await this.database();
+    const session = await db.collection<DbSession>("sessions").findOne({ token, expiresAt: { $gt: Date.now() } });
+    return session ? db.collection<DbUser>("users").findOne({ id: session.userId }) : null;
   }
 
   public async deleteSession(token: string): Promise<void> {
-    await this.ensureConnected();
-    if (this.isConnected && this.db) {
-      try {
-        await this.db.collection("sessions").deleteOne({ token });
-      } catch (err) {
-        console.error("[Autotask DB] deleteSession error in mongo:", err);
-      }
-    }
-
-    this.fallbackMemory = loadFallbackDb();
-    this.fallbackMemory.sessions = this.fallbackMemory.sessions.filter((s) => s.token !== token);
-    saveFallbackDb(this.fallbackMemory);
+    const db = await this.database();
+    await db.collection<DbSession>("sessions").deleteOne({ token });
   }
 
-  // =============================================
-  // TASK CRUD (per-user, synced across devices)
-  // =============================================
-
-  public async getTasksByUser(userId: string): Promise<DbTask[]> {
-    await this.ensureConnected();
-    if (this.isConnected && this.db) {
-      try {
-        return await this.db.collection<DbTask>("tasks").find({ userId }).sort({ targetTime: 1 }).toArray();
-      } catch (err) {
-        console.error("[Autotask DB] getTasksByUser error:", err);
-      }
-    }
-    this.fallbackMemory = loadFallbackDb();
-    return this.fallbackMemory.tasks.filter((t) => t.userId === userId);
+  public async getTasksByUser(userId: string, includeRemoved = false): Promise<DbTask[]> {
+    const db = await this.database();
+    return db.collection<DbTask>("tasks").find({ userId, ...(includeRemoved ? {} : { googleCalendarRemovedAt: { $exists: false } }) }, { projection: { _id: 0 } }).toArray();
   }
 
-  public async getTaskById(taskId: string, userId: string): Promise<DbTask | null> {
-    await this.ensureConnected();
-    if (this.isConnected && this.db) {
-      try {
-        const found = await this.db.collection<DbTask>("tasks").findOne({ id: taskId, userId });
-        if (found) return found;
-      } catch (err) {
-        console.error("[Autotask DB] getTaskById error:", err);
-      }
-    }
-    this.fallbackMemory = loadFallbackDb();
-    return this.fallbackMemory.tasks.find((t) => t.id === taskId && t.userId === userId) || null;
+  public async getTaskById(id: string, userId: string): Promise<DbTask | null> {
+    const db = await this.database();
+    return db.collection<DbTask>("tasks").findOne({ id, userId }, { projection: { _id: 0 } });
   }
 
-  public async getPendingTasks(leadTimeMs = 30 * 60 * 1000): Promise<DbTask[]> {
-    await this.ensureConnected();
+  public async getPendingTasks(leadTimeMs = 30 * 60 * 1_000): Promise<DbTask[]> {
+    const db = await this.database();
     const now = Date.now();
-    const researchThreshold = now + leadTimeMs;
-    if (this.isConnected && this.db) {
-      try {
-        return await this.db
-          .collection<DbTask>("tasks")
-          .find({
-            $or: [
-              {
-                status: "queued",
-                targetTime: { $lte: researchThreshold },
-                $or: [
-                  { nextRetryAt: { $exists: false } },
-                  { nextRetryAt: { $lte: now } },
-                ],
-              },
-              {
-                status: "ready",
-                targetTime: { $lte: now },
-              },
-            ],
-          })
-          .sort({ targetTime: 1 })
-          .toArray();
-      } catch (err) {
-        console.error("[Autotask DB] getPendingTasks error:", err);
-      }
-    }
-    this.fallbackMemory = loadFallbackDb();
-    return this.fallbackMemory.tasks.filter((t) => {
-      if (t.status === "ready" && t.targetTime <= now) return true;
-      if (t.status === "queued" && t.targetTime <= researchThreshold) {
-        if (t.nextRetryAt && t.nextRetryAt > now) return false;
-        return true;
-      }
-      return false;
-    });
+    const targetTime = { $lte: now + leadTimeMs };
+    return db.collection<DbTask>("tasks").find({
+      googleCalendarRemovedAt: { $exists: false },
+      $or: [
+        {
+          status: { $in: ["queued", "failed"] }, targetTime,
+          $or: [{ nextRetryAt: { $exists: false } }, { nextRetryAt: { $lte: now } }],
+        },
+        { status: "researching", updatedAt: { $lte: now - RESEARCH_LEASE_MS }, targetTime },
+        { status: "ready", targetTime: { $lte: now } },
+      ],
+    }, { projection: { _id: 0 } }).sort({ targetTime: 1 }).toArray();
   }
 
   public async upsertTask(task: DbTask): Promise<DbTask> {
-    await this.ensureConnected();
+    const db = await this.database();
+    const { _id, googleCalendarRemovedAt: _googleCalendarRemovedAt, ...fields } = task as DbTask & { _id?: unknown };
     task.updatedAt = Date.now();
-
-    if (this.isConnected && this.db) {
-      try {
-        await this.db.collection("tasks").updateOne(
-          { id: task.id },
-          { $set: task },
-          { upsert: true }
-        );
-      } catch (err) {
-        console.error("[Autotask DB] upsertTask error:", err);
-      }
-    }
-
-    this.fallbackMemory = loadFallbackDb();
-    const idx = this.fallbackMemory.tasks.findIndex((t) => t.id === task.id);
-    if (idx >= 0) {
-      this.fallbackMemory.tasks[idx] = task;
-    } else {
-      this.fallbackMemory.tasks.push(task);
-    }
-    saveFallbackDb(this.fallbackMemory);
+    const set = Object.fromEntries(Object.entries({ ...fields, updatedAt: task.updatedAt }).filter(([, value]) => value !== undefined));
+    const unset = Object.fromEntries(Object.entries(fields).filter(([, value]) => value === undefined).map(([key]) => [key, "" as const]));
+    await db.collection<DbTask>("tasks").updateOne(
+      { id: task.id, userId: task.userId },
+      { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) },
+      { upsert: true },
+    );
     return task;
   }
 
-  public async upsertTasks(tasks: DbTask[]): Promise<void> {
+  public async insertCalendarBriefings(tasks: DbTask[]): Promise<number> {
+    if (!tasks.length) return 0;
+    const db = await this.database();
+    const result = await db.collection<DbTask>("tasks").bulkWrite(tasks.map((task) => ({
+      updateOne: {
+        filter: { id: task.id },
+        update: { $setOnInsert: task },
+        upsert: true,
+      },
+    })), { ordered: false });
+    return result.upsertedCount;
+  }
+
+  public async getUpcomingCalendarBriefings(userId: string, now: number): Promise<DbTask[]> {
+    const db = await this.database();
+    const lead = 30 * 60_000;
+    return db.collection<DbTask>("tasks").find({
+      userId, googleCalendarEventId: { $type: "string" },
+      googleCalendarRemovedAt: { $exists: false },
+      targetTime: { $gt: now - lead, $lte: now + 30 * 86_400_000 - lead },
+    }, { projection: { _id: 0 } }).toArray();
+  }
+
+  public async hideCalendarBriefings(userId: string, eventIds: string[], now: number): Promise<number> {
+    if (!eventIds.length) return 0;
+    const db = await this.database();
+    const result = await db.collection<DbTask>("tasks").updateMany({
+      userId, googleCalendarEventId: { $in: eventIds }, googleCalendarRemovedAt: { $exists: false },
+    }, { $set: { googleCalendarRemovedAt: now } });
+    return result.modifiedCount;
+  }
+
+  public async claimTaskForExecution(id: string, userId: string): Promise<{ claimed: boolean; task: DbTask | null }> {
+    const db = await this.database();
+    const tasks = db.collection<DbTask>("tasks");
     const now = Date.now();
-    for (const task of tasks) {
-      task.updatedAt = task.updatedAt || now;
-      await this.upsertTask(task);
-    }
+    const claimed = await tasks.findOneAndUpdate({
+      id, userId, googleCalendarRemovedAt: { $exists: false },
+      $or: [
+        { status: { $in: ["queued", "failed"] } },
+        { status: "researching", updatedAt: { $lte: now - RESEARCH_LEASE_MS } },
+      ],
+    }, { $set: { status: "researching", updatedAt: now } }, { returnDocument: "after", projection: { _id: 0 } });
+    if (claimed) return { claimed: true, task: claimed };
+    const existing = await tasks.findOne({ id }, { projection: { _id: 0 } });
+    return { claimed: !existing, task: existing?.userId === userId ? existing : null };
   }
 
-  public async claimTaskForExecution(
-    taskId: string,
-    userId: string
-  ): Promise<{ claimed: boolean; task: DbTask | null }> {
-    await this.ensureConnected();
-
-    if (this.isConnected && this.db) {
-      try {
-        const col = this.db.collection<DbTask>("tasks");
-        const existing = await col.findOne({ id: taskId, userId });
-
-        if (!existing) {
-          return { claimed: true, task: null };
-        }
-
-        // 1. If already completed with a result, DO NOT RE-EXECUTE!
-        if ((existing.status === "ready" || existing.status === "delivered") && existing.result) {
-          return { claimed: false, task: existing };
-        }
-
-        // 2. If already researching within the last 90 seconds, another device has claimed it!
-        const now = Date.now();
-        if (existing.status === "researching" && existing.updatedAt && now - existing.updatedAt < 90000) {
-          return { claimed: false, task: existing };
-        }
-
-        // 3. Atomically claim it
-        const res = await col.findOneAndUpdate(
-          {
-            id: taskId,
-            userId,
-            $or: [
-              { status: { $in: ["queued", "failed"] } },
-              { status: "researching", updatedAt: { $lt: now - 90000 } },
-            ],
-          },
-          {
-            $set: {
-              status: "researching",
-              updatedAt: now,
-            },
-          },
-          { returnDocument: "after" }
-        );
-
-        if (res) {
-          return { claimed: true, task: res as DbTask };
-        }
-
-        const fresh = await col.findOne({ id: taskId, userId });
-        return { claimed: false, task: fresh };
-      } catch (err) {
-        console.error("[Autotask DB] claimTaskForExecution error in mongo:", err);
-      }
-    }
-
-    this.fallbackMemory = loadFallbackDb();
-    const existing = this.fallbackMemory.tasks.find((t) => t.id === taskId && t.userId === userId);
-    if (!existing) return { claimed: true, task: null };
-
-    if ((existing.status === "ready" || existing.status === "delivered") && existing.result) {
-      return { claimed: false, task: existing };
-    }
-
-    const now = Date.now();
-    if (existing.status === "researching" && existing.updatedAt && now - existing.updatedAt < 90000) {
-      return { claimed: false, task: existing };
-    }
-
-    existing.status = "researching";
-    existing.updatedAt = now;
-    saveFallbackDb(this.fallbackMemory);
-    return { claimed: true, task: existing };
+  public async deleteTaskById(id: string, userId: string): Promise<boolean> {
+    const db = await this.database();
+    return (await db.collection<DbTask>("tasks").deleteOne({ id, userId, googleCalendarRemovedAt: { $exists: false } })).deletedCount > 0;
   }
-
-  public async deleteTaskById(taskId: string, userId: string): Promise<boolean> {
-    await this.ensureConnected();
-    let deleted = false;
-    if (this.isConnected && this.db) {
-      try {
-        const result = await this.db.collection("tasks").deleteOne({ id: taskId, userId });
-        deleted = (result.deletedCount ?? 0) > 0;
-      } catch (err) {
-        console.error("[Autotask DB] deleteTaskById error:", err);
-      }
-    }
-
-    this.fallbackMemory = loadFallbackDb();
-    const before = this.fallbackMemory.tasks.length;
-    this.fallbackMemory.tasks = this.fallbackMemory.tasks.filter(
-      (t) => !(t.id === taskId && t.userId === userId)
-    );
-    if (this.fallbackMemory.tasks.length < before) deleted = true;
-    saveFallbackDb(this.fallbackMemory);
-    return deleted;
-  }
-
-  // =============================================
-  // USER SETTINGS & API KEY PERSISTENCE (MONGODB)
-  // =============================================
 
   public async getUserSettings(userId: string): Promise<DbUserSettings | null> {
-    await this.ensureConnected();
-    if (this.isConnected && this.db) {
-      try {
-        const found = await this.db.collection<DbUserSettings>("user_settings").findOne({ userId });
-        if (found) return found;
-      } catch (err) {
-        console.error("[Autotask DB] getUserSettings error:", err);
-      }
-    }
-    this.fallbackMemory = loadFallbackDb();
-    return (this.fallbackMemory.settings || []).find((s) => s.userId === userId) || null;
+    const db = await this.database();
+    return db.collection<DbUserSettings>("user_settings").findOne({ userId }, { projection: { _id: 0, userId: 1, updatedAt: 1, nvidiaApiKey: 1, nvidiaModel: 1 } });
   }
 
   public async saveUserSettings(userId: string, partial: Partial<DbUserSettings>): Promise<DbUserSettings> {
-    await this.ensureConnected();
-    const existing = await this.getUserSettings(userId);
-    const updated: DbUserSettings = {
-      userId,
-      nvidiaApiKey: partial.nvidiaApiKey !== undefined ? partial.nvidiaApiKey : (existing?.nvidiaApiKey || ""),
-      nvidiaModel: partial.nvidiaModel !== undefined ? partial.nvidiaModel : (existing?.nvidiaModel || ""),
-      opencodeApiKey: partial.opencodeApiKey !== undefined ? partial.opencodeApiKey : (existing?.opencodeApiKey || ""),
-      opencodeModel: partial.opencodeModel !== undefined ? partial.opencodeModel : (existing?.opencodeModel || ""),
-      opencodeEndpoint: partial.opencodeEndpoint !== undefined ? partial.opencodeEndpoint : (existing?.opencodeEndpoint || ""),
-      opencodeRunner: partial.opencodeRunner !== undefined ? partial.opencodeRunner : (existing?.opencodeRunner || ""),
-      updatedAt: Date.now(),
-    };
-
-    if (this.isConnected && this.db) {
-      try {
-        await this.db.collection("user_settings").updateOne(
-          { userId },
-          { $set: updated },
-          { upsert: true }
-        );
-      } catch (err) {
-        console.error("[Autotask DB] saveUserSettings error in mongo:", err);
-      }
+    const db = await this.database();
+    const settings = db.collection<DbUserSettings>("user_settings");
+    const update = { $set: { ...partial, userId, updatedAt: Date.now() } };
+    try {
+      const saved = await settings.findOneAndUpdate({ userId }, update, { upsert: true, returnDocument: "after", projection: { _id: 0, userId: 1, updatedAt: 1, nvidiaApiKey: 1, nvidiaModel: 1 } });
+      if (saved) return saved;
+    } catch (error) {
+      if (!(error instanceof MongoServerError) || error.code !== 11000) throw error;
+      const saved = await settings.findOneAndUpdate({ userId }, update, { returnDocument: "after", projection: { _id: 0, userId: 1, updatedAt: 1, nvidiaApiKey: 1, nvidiaModel: 1 } });
+      if (saved) return saved;
     }
+    throw new Error("MongoDB did not return the saved settings.");
+  }
 
-    this.fallbackMemory = loadFallbackDb();
-    if (!this.fallbackMemory.settings) this.fallbackMemory.settings = [];
-    const idx = this.fallbackMemory.settings.findIndex((s) => s.userId === userId);
-    if (idx >= 0) {
-      this.fallbackMemory.settings[idx] = updated;
-    } else {
-      this.fallbackMemory.settings.push(updated);
-    }
-    saveFallbackDb(this.fallbackMemory);
+  public async getGoogleCalendarCredential(userId: string): Promise<string | undefined> {
+    const db = await this.database();
+    const record = await db.collection<{ _id: string; credential: string }>("google_calendar_credentials").findOne({ _id: userId });
+    return record?.credential;
+  }
 
-    return updated;
+  public async setGoogleCalendarCredential(userId: string, credential?: string): Promise<void> {
+    const db = await this.database();
+    const collection = db.collection<{ _id: string; credential: string }>("google_calendar_credentials");
+    if (credential) await collection.updateOne({ _id: userId }, { $set: { credential } }, { upsert: true });
+    else await collection.deleteOne({ _id: userId });
+  }
+
+  public async getGlobalConfig(key: string): Promise<string> {
+    const db = await this.database();
+    const record = await db.collection<{ key: string; value: string }>("global_config").findOne({ key });
+    return record?.value ?? "";
   }
 }
 

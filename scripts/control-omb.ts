@@ -354,6 +354,7 @@ export function verificationServerEnvironment(parentEnv: NodeJS.ProcessEnv, data
     TMPDIR: fixtureTemp,
     HERMES_HOME: join(dataDir, ".hermes"),
     OMB_DATA_DIR: dataDir,
+    AUTOTASK_DATA_DIR: join(dataDir, "autotask"),
     OMB_PORT: String(port),
     OMB_WEBHOOK_PORT: String(port + 1),
     // The fixture's default CLI behaviour; a caller that sets

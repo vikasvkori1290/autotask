@@ -18,25 +18,23 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   const [dbStatus, setDbStatus] = useState<{ connected: boolean; mode: string } | null>(null);
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
   const [showServerConfig, setShowServerConfig] = useState(false);
-  const [customServerUrl, setCustomServerUrl] = useState(getApiBaseUrl() || DEFAULT_PRODUCTION_BACKEND);
+  const [customServerUrl, setCustomServerUrl] = useState(getApiBaseUrl);
   const [testingServer, setTestingServer] = useState(false);
+  const [activeServer, setActiveServer] = useState(() => getApiBaseUrl() || window.location.origin);
   const [serverMessage, setServerMessage] = useState<string | null>(null);
 
   const checkServer = async (): Promise<{ ok: boolean; error?: string }> => {
     try {
       const res = await autotaskFetch("/api/autotask/db-status");
-      if (res.ok) {
-        const data = await res.json();
-        setServerOnline(true);
-        if (data.ok) {
-          setDbStatus({ connected: Boolean(data.connected), mode: data.mode });
-        }
-        return { ok: true };
-      }
-      setServerOnline(false);
-      return { ok: false, error: `Server returned HTTP ${res.status}` };
+      const data = await res.json().catch(() => null);
+      const reachedBackend = typeof data?.connected === "boolean";
+      setServerOnline(reachedBackend);
+      setDbStatus(reachedBackend ? { connected: data.connected, mode: data.mode } : null);
+      if (res.ok && data?.connected === true) return { ok: true };
+      return { ok: false, error: data?.lastError || `Server returned HTTP ${res.status}` };
     } catch (err) {
       setServerOnline(false);
+      setDbStatus(null);
       const msg = err instanceof Error ? err.message : String(err);
       return { ok: false, error: msg };
     }
@@ -68,6 +66,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
         } else {
           setError(res.error || "Failed to sign in.");
           setErrorCode(res.code || null);
+          if (res.code === "USER_NOT_FOUND") setShowServerConfig(true);
         }
       }
     } catch (err) {
@@ -250,9 +249,13 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
               className="flex items-center gap-1.5 text-slate-500 hover:text-indigo-600 transition"
               title="Configure backend server URL"
             >
-              <span className={`inline-block size-2 rounded-full ${serverOnline === true ? "bg-emerald-500" : serverOnline === false ? "bg-rose-500" : "bg-amber-400"}`} />
+              <span className={`inline-block size-2 rounded-full ${serverOnline === true && dbStatus?.connected ? "bg-emerald-500" : serverOnline === true ? "bg-amber-400" : "bg-rose-500"}`} />
               <span className="font-medium">
-                {serverOnline === true ? (dbStatus?.connected ? "MongoDB Sync" : "Server Online") : "Server Offline"}
+                {serverOnline === true
+                  ? dbStatus?.connected
+                    ? "MongoDB Sync"
+                    : "DB Offline (Tap ⚙️)"
+                  : "Server Offline"}
               </span>
               <Settings className="size-3" />
             </button>
@@ -273,8 +276,27 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
                 )}
               </div>
 
+              <div className="flex gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setCustomServerUrl(DEFAULT_PRODUCTION_BACKEND)}
+                  className="px-2 py-1 text-[10px] rounded-lg bg-slate-200/80 hover:bg-slate-300 text-slate-700 font-medium transition"
+                >
+                  Cloud (Vercel)
+                </button>
+                {!isMobileApp() && (
+                  <button
+                    type="button"
+                    onClick={() => setCustomServerUrl("http://localhost:5199")}
+                    className="px-2 py-1 text-[10px] rounded-lg bg-indigo-100 hover:bg-indigo-200 text-indigo-800 font-medium transition"
+                  >
+                    Local server
+                  </button>
+                )}
+              </div>
+
               <p className="text-[11px] text-slate-500 leading-relaxed">
-                Connect your mobile app to your PC or deployed cloud server:
+                Active backend <span className="break-all font-mono">{activeServer}</span>
               </p>
 
               <div className="flex gap-2">
@@ -292,6 +314,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
                     setTestingServer(true);
                     setServerMessage(null);
                     setApiBaseUrl(customServerUrl);
+                    setActiveServer(getApiBaseUrl() || window.location.origin);
                     const res = await checkServer();
                     setTestingServer(false);
                     if (res.ok) {
@@ -307,8 +330,8 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
               </div>
 
               {serverMessage && (
-                <p className={`text-[11px] font-medium flex items-center gap-1 ${serverOnline ? "text-emerald-600" : "text-rose-600"}`}>
-                  {serverOnline ? <CheckCircle2 className="size-3" /> : <AlertCircle className="size-3" />}
+                <p className={`text-[11px] font-medium flex items-center gap-1 ${dbStatus?.connected ? "text-emerald-600" : "text-rose-600"}`}>
+                  {dbStatus?.connected ? <CheckCircle2 className="size-3" /> : <AlertCircle className="size-3" />}
                   {serverMessage}
                 </p>
               )}

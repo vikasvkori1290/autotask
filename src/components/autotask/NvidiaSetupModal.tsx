@@ -33,10 +33,10 @@ export function NvidiaSetupModal({ isOpen, onSaved, canClose = false, onClose }:
     setTesting(true);
     setTestResult(null);
 
-    const res = await testNvidiaKey(apiKey);
+    const res = await testNvidiaKey(apiKey, selectedModel);
     setTesting(false);
     if (res.ok) {
-      setTestResult({ ok: true, msg: "Connection verified! NVIDIA NIM API key is valid." });
+      setTestResult({ ok: true, msg: "Connection successful. NVIDIA accepted your key and the selected model responded." });
     } else {
       setTestResult({ ok: false, msg: res.error || "Verification failed. Check your key." });
     }
@@ -108,6 +108,7 @@ export function NvidiaSetupModal({ isOpen, onSaved, canClose = false, onClose }:
                 <input
                   type={showKey ? "text" : "password"}
                   required
+                  disabled={testing}
                   value={apiKey}
                   onChange={(e) => {
                     setKey(e.target.value);
@@ -136,7 +137,6 @@ export function NvidiaSetupModal({ isOpen, onSaved, canClose = false, onClose }:
                 {AVAILABLE_NVIDIA_MODELS.map((model) => (
                   <label
                     key={model.id}
-                    onClick={() => setModel(model.id)}
                     className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition ${
                       selectedModel === model.id
                         ? "bg-emerald-50/90 border-emerald-300 text-emerald-950 shadow-xs ring-1 ring-emerald-400/20"
@@ -147,7 +147,11 @@ export function NvidiaSetupModal({ isOpen, onSaved, canClose = false, onClose }:
                       type="radio"
                       name="model"
                       checked={selectedModel === model.id}
-                      onChange={() => setModel(model.id)}
+                      disabled={testing}
+                      onChange={() => {
+                        setModel(model.id);
+                        setTestResult(null);
+                      }}
                       className="mt-1 accent-emerald-600"
                     />
                     <div className="flex-1 min-w-0">
@@ -164,9 +168,14 @@ export function NvidiaSetupModal({ isOpen, onSaved, canClose = false, onClose }:
               </div>
             </div>
 
-            {/* Status feedback */}
+          </div>
+
+          {/* Action buttons footer */}
+          <div className="shrink-0 p-4 sm:p-5 pt-3 bg-slate-50/90 border-t border-slate-100 space-y-2.5">
+            {testing && <p role="status" className="text-xs text-slate-600">Testing the selected NVIDIA model…</p>}
             {testResult && (
               <div
+                role={testResult.ok ? "status" : "alert"}
                 className={`flex items-start gap-2 p-3 rounded-xl text-xs border animate-in fade-in duration-150 ${
                   testResult.ok
                     ? "bg-emerald-50 border-emerald-200 text-emerald-800"
@@ -181,37 +190,36 @@ export function NvidiaSetupModal({ isOpen, onSaved, canClose = false, onClose }:
                 <span className="leading-snug">{testResult.msg}</span>
               </div>
             )}
-          </div>
-
-          {/* Action buttons footer */}
-          <div className="shrink-0 p-4 sm:p-5 pt-3 bg-slate-50/90 border-t border-slate-100 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2.5">
-            <button
-              type="button"
-              onClick={handleTestKey}
-              disabled={testing}
-              className="w-full sm:w-auto py-2.5 px-4 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 shadow-xs flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50"
-            >
-              {testing ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5 text-emerald-600" />}
-              <span>Test Connection</span>
-            </button>
-
-            <div className="flex items-center gap-2 w-full sm:w-auto">
-              {canClose && onClose && (
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="flex-1 sm:flex-initial py-2.5 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-600 hover:text-slate-900 transition text-center shadow-xs"
-                >
-                  Cancel
-                </button>
-              )}
-
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2.5">
               <button
-                type="submit"
-                className="flex-1 sm:flex-initial py-2.5 px-5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-md shadow-slate-900/10 active:scale-95 transition whitespace-nowrap text-center"
+                type="button"
+                onClick={handleTestKey}
+                disabled={testing}
+                className="w-full sm:w-auto py-2.5 px-4 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 shadow-xs flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50"
               >
-                Save &amp; Continue
+                {testing ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5 text-emerald-600" />}
+                <span>{testing ? "Testing…" : "Test Connection"}</span>
               </button>
+
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                {canClose && onClose && (
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="flex-1 sm:flex-initial py-2.5 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-600 hover:text-slate-900 transition text-center shadow-xs"
+                  >
+                    Cancel
+                  </button>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={testing}
+                  className="flex-1 sm:flex-initial py-2.5 px-5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-md shadow-slate-900/10 active:scale-95 transition whitespace-nowrap text-center"
+                >
+                  Save &amp; Continue
+                </button>
+              </div>
             </div>
           </div>
         </form>

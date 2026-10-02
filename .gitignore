@@ -46,3 +46,4 @@ deploy/podman/.env.*
 
 *.apk
 android-legacy/
+/android/app/autotask-signing.properties

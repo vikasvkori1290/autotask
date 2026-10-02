@@ -552,6 +552,7 @@ import {
 // Keep these two last: a route module may import any server module, and
 // loading the table after everything above leaves module start-up order as is.
 import { json, onJsonBody, parsedBodyOf, readBody } from "./harness/http.ts";
+import { startAutotaskWorker } from "./routes/autotask.ts";
 import { ROUTES, dispatchRoutes } from "./routes/table.ts";
 import { createHostedSlackRoutes } from "./routes/hosted-slack.ts";
 import { createBotPresetRoutes } from "./routes/bot-presets.ts";
@@ -22407,6 +22408,7 @@ restoreChannelMessages();
 }
 
 server.listen(PORT, "127.0.0.1", () => {
+  server.once("close", startAutotaskWorker());
   companyRuntimeReady();
   console.log(`openmausbot server on http://127.0.0.1:${PORT}`);
   followupsReady = true;

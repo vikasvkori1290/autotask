@@ -1,5 +1,11 @@
 apply plugin: 'com.android.application'
 
+def releaseSigning = new Properties()
+def releaseSigningFile = file('autotask-signing.properties')
+if (releaseSigningFile.exists()) {
+    releaseSigningFile.withInputStream { releaseSigning.load(it) }
+}
+
 android {
     namespace = "com.autotask.ai"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -7,8 +13,8 @@ android {
         applicationId "com.autotask.ai"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 2
-        versionName "1.1"
+        versionCode 3
+        versionName "1.2"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -19,9 +25,11 @@ android {
     signingConfigs {
         release {
             storeFile file('autotask-release.keystore')
-            storePassword 'autotask2026'
+
+            storePassword releaseSigning.getProperty("storePassword")
             keyAlias 'autotask'
-            keyPassword 'autotask2026'
+
+            keyPassword releaseSigning.getProperty("keyPassword")
             v1SigningEnabled true
             v2SigningEnabled true
         }

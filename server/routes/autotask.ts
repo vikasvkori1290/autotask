@@ -1,172 +1,6 @@
+import { handleGoogleCalendar } from "../google-calendar.ts";
 import { PASS, type RouteHandler } from "./types.ts";
-import { dbService, type DbTask } from "../autotask-db.ts";
-import fs from "fs";
-import path from "path";
-import { execSync, spawn } from "child_process";
-
-export interface OpencodeCliStatus {
-  installed: boolean;
-  version?: string;
-  path?: string;
-  models: Array<{ id: string; name: string; badge: string; isCli: boolean }>;
-  error?: string;
-}
-
-const DEFAULT_CLI_MODELS = [
-  { id: "opencode/space-bunny-free", name: "Space Bunny Free", badge: "Local CLI · Free", isCli: true },
-  { id: "opencode/nemotron-3.5-lightning-free", name: "Nemotron 3.5 Lightning", badge: "Local CLI · Free", isCli: true },
-  { id: "opencode/ling-3.0-flash-fin-free", name: "Ling 3.0 Flash", badge: "Local CLI · Free", isCli: true },
-  { id: "opencode/mimo-v2.6-flash-free", name: "Mimo v2.6 Flash", badge: "Local CLI · Free", isCli: true },
-];
-
-export function findOpencodeBinary(): string | null {
-  const appData = process.env.APPDATA || "";
-  const candidates = [
-    process.env.OPENCODE_BIN_PATH,
-    path.join(appData, "npm", "node_modules", "opencode-ai", "bin", "opencode.exe"),
-    path.join(appData, "npm", "opencode.cmd"),
-  ].filter(Boolean) as string[];
-
-  for (const c of candidates) {
-    if (c && fs.existsSync(c)) {
-      return c;
-    }
-  }
-
-  try {
-    const whichCmd = process.platform === "win32" ? "where opencode" : "which opencode";
-    const found = execSync(whichCmd, { stdio: ["ignore", "pipe", "ignore"] })
-      .toString()
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean)[0];
-    if (found && fs.existsSync(found)) {
-      return found;
-    }
-  } catch {
-    // ignore
-  }
-
-  return null;
-}
-
-export function getOpencodeCliInfo(): OpencodeCliStatus {
-  const bin = findOpencodeBinary();
-  if (!bin) {
-    return {
-      installed: false,
-      models: DEFAULT_CLI_MODELS,
-      error: "opencode binary not found on local system.",
-    };
-  }
-
-  try {
-    const version = execSync(`"${bin}" --version`, { stdio: ["ignore", "pipe", "ignore"], timeout: 6000 })
-      .toString()
-      .trim();
-    return {
-      installed: true,
-      version: version || "1.18.x",
-      path: bin,
-      models: DEFAULT_CLI_MODELS,
-    };
-  } catch (err) {
-    return {
-      installed: true,
-      path: bin,
-      models: DEFAULT_CLI_MODELS,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
-export async function runOpencodeBinary(
-  prompt: string,
-  model = "opencode/space-bunny-free",
-  envKey?: string,
-  timeoutMs = 60000
-): Promise<{ ok: boolean; output?: string; error?: string }> {
-  const bin = findOpencodeBinary();
-  if (!bin) {
-    return { ok: false, error: "OpenCode binary is not installed on the local system." };
-  }
-
-  return new Promise((resolve) => {
-    let resolved = false;
-    let stdout = "";
-    let stderr = "";
-
-    const env = { ...process.env };
-    if (envKey) {
-      env.OPENCODE_API_KEY = envKey;
-    }
-
-    const args = ["run", "-m", model, "--format", "default", "--pure"];
-    const child = spawn(bin, args, {
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    const timer = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        try {
-          child.kill("SIGKILL");
-        } catch {}
-        resolve({
-          ok: false,
-          error: `OpenCode CLI timed out after ${Math.round(timeoutMs / 1000)} seconds`,
-        });
-      }
-    }, timeoutMs);
-
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-
-    child.on("error", (err) => {
-      if (!resolved) {
-        resolved = true;
-        clearTimeout(timer);
-        resolve({ ok: false, error: err.message });
-      }
-    });
-
-    child.on("close", (code) => {
-      if (!resolved) {
-        resolved = true;
-        clearTimeout(timer);
-        const cleanOut = stdout.replace(/^\s*>.*?\r?\n/g, "").trim();
-        if (code === 0 && cleanOut) {
-          resolve({ ok: true, output: cleanOut });
-        } else {
-          resolve({
-            ok: false,
-            error: stderr.trim() || `Process exited with code ${code}`,
-            output: cleanOut,
-          });
-        }
-      }
-    });
-
-    try {
-      child.stdin.write(prompt + "\n");
-      child.stdin.end();
-    } catch (writeErr) {
-      if (!resolved) {
-        resolved = true;
-        clearTimeout(timer);
-        resolve({ ok: false, error: writeErr instanceof Error ? writeErr.message : String(writeErr) });
-      }
-    }
-  });
-}
-
+import { dbService, type DbTask, type DbTaskResult } from "../autotask-db.ts";
 
 interface SearchResult {
   title: string;
@@ -174,18 +8,18 @@ interface SearchResult {
   snippet: string;
 }
 
-/**
- * Perform a clean, free DuckDuckGo HTML web search.
- */
-async function performWebSearch(query: string, maxResults = 6): Promise<SearchResult[]> {
+async function searchDuckDuckGo(query: string, maxResults: number): Promise<SearchResult[]> {
   try {
-    const encoded = encodeURIComponent(query.trim());
-    const res = await fetch(`https://html.duckduckgo.com/html/?q=${encoded}`, {
+    const res = await fetch("https://html.duckduckgo.com/html/", {
+      method: "POST",
+      signal: AbortSignal.timeout(8_000),
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Content-Type": "application/x-www-form-urlencoded",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
       },
+      body: new URLSearchParams({ q: query.trim() }),
     });
 
     if (!res.ok) {
@@ -195,16 +29,20 @@ async function performWebSearch(query: string, maxResults = 6): Promise<SearchRe
     const html = await res.text();
     const results: SearchResult[] = [];
 
-    const itemRegex = /<a[^>]+class="result__url"[^>]+href="([^"]+)"[^>]*>[\s\S]*?<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
+    const snippetRegex = /<a[^>]+class=["']result__snippet["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/g;
     let match: RegExpExecArray | null;
 
-    while ((match = itemRegex.exec(html)) !== null && results.length < maxResults) {
+    while ((match = snippetRegex.exec(html)) !== null && results.length < maxResults) {
       let rawUrl = match[1] ?? "";
       const rawSnippet = match[2] ?? "";
 
       if (rawUrl.includes("uddg=")) {
-        const urlParams = new URL(rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl).searchParams;
-        rawUrl = urlParams.get("uddg") || rawUrl;
+        try {
+          const urlParams = new URL(rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl).searchParams;
+          rawUrl = urlParams.get("uddg") || rawUrl;
+        } catch {
+          // ignore URL parse errors
+        }
       }
 
       const cleanSnippet = rawSnippet
@@ -220,7 +58,7 @@ async function performWebSearch(query: string, maxResults = 6): Promise<SearchRe
         const u = new URL(rawUrl);
         title = u.hostname.replace(/^www\./, "");
       } catch {
-        title = "Source";
+        title = "Web Source";
       }
 
       if (cleanSnippet && rawUrl.startsWith("http")) {
@@ -239,6 +77,73 @@ async function performWebSearch(query: string, maxResults = 6): Promise<SearchRe
   }
 }
 
+function readRssText(item: string, tag: "title" | "link" | "description" | "pubDate"): string {
+  const text = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i").exec(item)?.[1] ?? "";
+  return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;|&#x27;/gi, "'")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function searchNewsFeed(url: string | URL, maxResults: number): Promise<SearchResult[]> {
+  try {
+    const response = await fetch(url, {
+      headers: { Accept: "application/rss+xml, application/xml, text/xml" },
+      signal: AbortSignal.timeout(7_000),
+    });
+    if (!response.ok) return [];
+
+    const results: SearchResult[] = [];
+    const seen = new Set<string>();
+    const xml = await response.text();
+    for (const [item] of xml.matchAll(/<item(?:\s[^>]*)?>[\s\S]*?<\/item>/gi)) {
+      const title = readRssText(item, "title");
+      const link = readRssText(item, "link");
+      if (!title || !URL.canParse(link) || !/^https?:\/\//i.test(link) || seen.has(link)) continue;
+      const description = readRssText(item, "description").slice(0, 500);
+      const published = readRssText(item, "pubDate");
+      seen.add(link);
+      results.push({ title, url: link, snippet: [published, description || title].filter(Boolean).join(" — ") });
+      if (results.length >= maxResults) break;
+    }
+    return results;
+  } catch (error) {
+    console.warn("[Autotask] News feed unavailable:", error instanceof Error ? error.message : String(error));
+    return [];
+  }
+}
+
+async function performWebSearch(prompt: string, maxResults = 6): Promise<SearchResult[]> {
+  const query = prompt.trim()
+    .replace(/^(?:please\s+)?(?:go through|search|browse|check)\s+(?:the\s+)?(?:internet|web|online)\s+(?:and\s+)?/i, "")
+    .replace(/^(?:please\s+)?(?:tell me|give me|find me|show me)\s+/i, "")
+    .replace(/^(?:the\s+)?(?:latest\s+)?(?:updates?|news)\s+(?:on|about|for)\s+/i, "")
+    .trim() || prompt.trim();
+  const explicitNews = /\b(?:news|updates?|headlines)\b/i.test(prompt);
+  const newsUrl = new URL("https://news.google.com/rss/search");
+  newsUrl.search = new URLSearchParams({
+    q: query + (explicitNews ? " when:14d" : ""), hl: "en-US", gl: "US", ceid: "US:en",
+  }).toString();
+
+  if (explicitNews) {
+    const news = await searchNewsFeed(newsUrl, maxResults);
+    if (news.length) return news;
+    if (/^nvidia[.?!]*$/i.test(query)) {
+      const newsroom = await searchNewsFeed("https://nvidianews.nvidia.com/releases.xml", maxResults);
+      if (newsroom.length) return newsroom;
+    }
+  }
+
+  const web = await searchDuckDuckGo(query, maxResults);
+  return web.length || explicitNews ? web : searchNewsFeed(newsUrl, maxResults);
+}
+
 async function getJsonBody(req: any, readBodyFn: any): Promise<any> {
   try {
     const raw = await readBodyFn(req);
@@ -253,9 +158,21 @@ async function getJsonBody(req: any, readBodyFn: any): Promise<any> {
 
 // Server-level in-flight execution registry to guarantee exactly ONE model call per task
 const inFlightExecutions = new Map<string, Promise<any>>();
+const NO_RESEARCH_RESULTS = "The AI provider returned no briefing and web search returned no sources. AutoTask will retry.";
 
 export function createAutotaskRoutes(): RouteHandler {
-  return async ({ req, res, path, method, json, readBody }) => {
+  return async (context) => {
+    const { req, res, path, method, json, readBody } = context;
+    if (path === "/api/autotask/db-status") {
+      const connected = await dbService.connect();
+      return json(res, connected ? 200 : 503, { ok: connected, ...dbService.getStatus() });
+    }
+    const needsDatabase = ["/auth/", "/tasks", "/settings", "/execute", "/worker", "/google-calendar/"]
+      .some((route) => path.startsWith("/api/autotask" + route)) || path === "/api/worker";
+    if (needsDatabase && !await dbService.connect()) {
+      return json(res, 503, { ok: false, error: dbService.getStatus().lastError ?? "MongoDB is unavailable." });
+    }
+    if (path.startsWith("/api/autotask/google-calendar/")) return handleGoogleCalendar(context);
     // Helper: Authenticate user from Bearer token
     const authenticateUser = async () => {
       let token = "";
@@ -265,14 +182,6 @@ export function createAutotaskRoutes(): RouteHandler {
       if (!token) return null;
       return dbService.validateSession(token);
     };
-
-    // 0. DB Status
-    if (path === "/api/autotask/db-status") {
-      if (!dbService.getStatus().connected) {
-        await dbService.connect();
-      }
-      return json(res, 200, { ok: true, ...dbService.getStatus() });
-    }
 
     // 1. Auth: Sign Up (check existence, hash password, insert to MongoDB)
     if (path === "/api/autotask/auth/signup" && method === "POST") {
@@ -415,10 +324,6 @@ export function createAutotaskRoutes(): RouteHandler {
         const saved = await dbService.saveUserSettings(user.id, {
           nvidiaApiKey: body.nvidiaApiKey !== undefined ? String(body.nvidiaApiKey).trim() : undefined,
           nvidiaModel: body.nvidiaModel !== undefined ? String(body.nvidiaModel).trim() : undefined,
-          opencodeApiKey: body.opencodeApiKey !== undefined ? String(body.opencodeApiKey).trim() : undefined,
-          opencodeModel: body.opencodeModel !== undefined ? String(body.opencodeModel).trim() : undefined,
-          opencodeEndpoint: body.opencodeEndpoint !== undefined ? String(body.opencodeEndpoint).trim() : undefined,
-          opencodeRunner: body.opencodeRunner !== undefined ? String(body.opencodeRunner).trim() : undefined,
         });
 
         return json(res, 200, { ok: true, settings: saved });
@@ -482,7 +387,7 @@ export function createAutotaskRoutes(): RouteHandler {
 
         const body = await getJsonBody(req, readBody);
         const task = body.task;
-        if (!task || !task.id) {
+        if (typeof task?.id !== "string" || !task.id) {
           return json(res, 400, { ok: false, error: "Task with id is required." });
         }
 
@@ -490,6 +395,9 @@ export function createAutotaskRoutes(): RouteHandler {
 
         // Check existing server task to prevent clobbering completed results
         const existing = await dbService.getTaskById(task.id, user.id);
+        if (existing?.googleCalendarRemovedAt !== undefined) {
+          return json(res, 410, { ok: false, error: "This Google Calendar event was removed." });
+        }
         if (existing) {
           if (!shouldUpdateTaskState(existing, task)) {
             // Server task is ahead (e.g. already ready or delivered) — return authoritative server state
@@ -520,21 +428,24 @@ export function createAutotaskRoutes(): RouteHandler {
         const deletedIds: string[] = Array.isArray(body.deletedIds) ? body.deletedIds : [];
 
         // Get current server tasks
-        const serverTasks = await dbService.getTasksByUser(user.id);
+        const serverTasks = await dbService.getTasksByUser(user.id, true);
         const serverMap = new Map(serverTasks.map((t) => [t.id, t]));
 
         // Process deletions
         for (const delId of deletedIds) {
+          if (typeof delId !== "string" || !delId) continue;
+          if (serverMap.get(delId)?.googleCalendarRemovedAt !== undefined) continue;
           await dbService.deleteTaskById(delId, user.id);
           serverMap.delete(delId);
         }
 
         // Smart merge: protect completed results from being overwritten by lagging clients
         for (const clientTask of clientTasks) {
-          if (!clientTask.id) continue;
+          if (typeof clientTask?.id !== "string" || !clientTask.id) continue;
           clientTask.userId = user.id;
 
           const serverTask = serverMap.get(clientTask.id);
+          if (serverTask?.googleCalendarRemovedAt !== undefined) continue;
           if (!serverTask) {
             clientTask.updatedAt = clientTask.updatedAt || Date.now();
             await dbService.upsertTask(clientTask);
@@ -583,81 +494,45 @@ export function createAutotaskRoutes(): RouteHandler {
           return json(res, 400, { ok: false, error: "API key is required" });
         }
 
-        const probe = await fetch("https://integrate.api.nvidia.com/v1/models", {
-          headers: {
-            "Authorization": `Bearer ${apiKey}`,
-            "Accept": "application/json",
-          },
-        });
+        const model = String(body.model || "").trim();
+        const signal = AbortSignal.timeout(12_000);
+        const headers = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
+        const probe = model
+          ? await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+              method: "POST",
+              headers,
+              signal,
+              body: JSON.stringify({
+                model, messages: [{ role: "user", content: "Reply with OK." }],
+                max_tokens: 64,
+              }),
+            })
+          : await fetch("https://integrate.api.nvidia.com/v1/models", { headers, signal });
 
         if (!probe.ok) {
-          const errText = await probe.text();
-          return json(res, probe.status, {
-            ok: false,
-            error: `NVIDIA API key rejected (${probe.status}): ${errText.slice(0, 200)}`,
-          });
+          const status = probe.status;
+          const error = status === 401 ? "NVIDIA rejected the API key (401). Check that it is correct and active."
+            : status === 403 ? "NVIDIA denied access (403). Check the key permissions and model access."
+            : (status === 404 || status === 410) && model ? `The selected NVIDIA model is unavailable (HTTP ${status}). Try a different model.`
+            : status === 429 ? "NVIDIA rate limit or quota reached (429). Check your usage and try again."
+            : `NVIDIA could not complete the connection test (HTTP ${status}).`;
+          return json(res, status, { ok: false, error });
         }
 
-        const data = await probe.json() as { data?: unknown[] };
-        return json(res, 200, { ok: true, count: data?.data?.length ?? 0 });
-      } catch (err) {
-        return json(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
-      }
-    }
-
-    // 2. Validate OpenCode API Key
-    if (path === "/api/autotask/opencode/validate-key" && method === "POST") {
-      try {
-        const body = await getJsonBody(req, readBody);
-        const apiKey = String(body.apiKey || "").trim();
-        const endpoint = String(body.endpoint || "https://api.opencode.ai/v1").replace(/\/+$/, "");
-
-        if (!apiKey) {
-          return json(res, 200, { ok: true, note: "Free tier community model enabled" });
+        const data = await probe.json() as { data?: unknown[]; choices?: Array<{ message?: { content?: string } }> };
+        if (model && !data.choices?.[0]?.message?.content?.trim()) {
+          return json(res, 502, { ok: false, error: "NVIDIA accepted the request, but the selected model returned no text. Try a different model." });
         }
-
-        const probe = await fetch(`${endpoint}/models`, {
-          headers: {
-            "Authorization": `Bearer ${apiKey}`,
-            "Accept": "application/json",
-          },
+        return json(res, 200, { ok: true, ...(model ? { testedModel: model } : { count: data.data?.length ?? 0 }) });
+      } catch (error) {
+        const timedOut = error instanceof Error && error.name === "TimeoutError";
+        return json(res, timedOut ? 504 : 502, {
+          ok: false,
+          error: timedOut ? "NVIDIA did not respond in time. Try again." : "The AutoTask backend could not reach NVIDIA or received an invalid response.",
         });
-
-        if (!probe.ok) {
-          const errText = await probe.text();
-          return json(res, probe.status, {
-            ok: false,
-            error: `OpenCode rejected (${probe.status}): ${errText.slice(0, 200)}`,
-          });
-        }
-
-        const data = await probe.json() as { data?: unknown[] };
-        return json(res, 200, { ok: true, count: data?.data?.length ?? 0 });
-      } catch (err) {
-        return json(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     }
 
-    // OpenCode CLI Status
-    if (path === "/api/autotask/opencode/cli-status") {
-      const info = getOpencodeCliInfo();
-      return json(res, 200, { ok: true, ...info });
-    }
-
-    // OpenCode CLI Test
-    if (path === "/api/autotask/opencode/cli-test" && method === "POST") {
-      try {
-        const body = await getJsonBody(req, readBody);
-        const model = String(body.model || "opencode/space-bunny-free").trim();
-        const testPrompt = "Please respond with: 'OpenCode CLI is operational.'";
-        const result = await runOpencodeBinary(testPrompt, model, body.apiKey, 25000);
-        return json(res, 200, result);
-      } catch (err) {
-        return json(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
-      }
-    }
-
-    // 3. Perform Web Search
     if (path === "/api/autotask/search" && method === "POST") {
       try {
         const body = await getJsonBody(req, readBody);
@@ -674,7 +549,7 @@ export function createAutotaskRoutes(): RouteHandler {
       }
     }
 
-    // 4. Execute Autonomous Task using Web Search & AI Engine (NVIDIA or OpenCode)
+    // 4. Execute Autonomous Task using Web Search & AI Engine (NVIDIA NIM)
     // Server-enforced single-execution guarantee: exactly ONE model request per task
     if (path === "/api/autotask/execute" && method === "POST") {
       try {
@@ -685,10 +560,20 @@ export function createAutotaskRoutes(): RouteHandler {
           return json(res, 401, { ok: false, error: "Authentication required to execute tasks." });
         }
 
+        const prompt = String(body.prompt || "").trim();
+        if (!prompt) return json(res, 400, { ok: false, error: "Task prompt is required" });
+        const executionKey = user.id + ":" + taskId;
+        if (taskId && inFlightExecutions.has(executionKey)) {
+          return json(res, 202, { ok: true, pending: true });
+        }
+
         // 1. If this task is already completed in MongoDB or being researched by another device,
         // NEVER fire a duplicate parallel search or AI request!
         if (taskId) {
           const claim = await dbService.claimTaskForExecution(taskId, user.id);
+          if (claim.task?.googleCalendarRemovedAt !== undefined) {
+            return json(res, 410, { ok: false, error: "This Google Calendar event was removed." });
+          }
           if (!claim.claimed && claim.task) {
             // Task has already been completed in MongoDB — return immediately!
             if ((claim.task.status === "ready" || claim.task.status === "delivered") && claim.task.result) {
@@ -705,52 +590,19 @@ export function createAutotaskRoutes(): RouteHandler {
               });
             }
 
-            // Another device is currently researching. Poll MongoDB for up to 45 seconds
-            // to fetch the completed result directly without duplicate model execution.
-            if (claim.task.status === "researching") {
-              for (let i = 0; i < 20; i++) {
-                await new Promise((r) => setTimeout(r, 2000));
-                const poll = await dbService.getTaskById(taskId, user.id);
-                if (poll && (poll.status === "ready" || poll.status === "delivered") && poll.result) {
-                  return json(res, 200, {
-                    ok: true,
-                    cached: true,
-                    taskId,
-                    summary: poll.result.summary,
-                    sources: poll.result.sources || [],
-                    completedAt: poll.result.completedAt || Date.now(),
-                    model: poll.result.model,
-                    engine: poll.result.engine,
-                    runner: poll.result.runner,
-                  });
-                }
-              }
-            }
           }
-
-          // 2. If this task is ALREADY in-flight locally, attach to the existing execution promise
-          if (inFlightExecutions.has(taskId)) {
-            try {
-              const inFlightResult = await inFlightExecutions.get(taskId);
-              return json(res, 200, inFlightResult);
-            } catch (inflightErr) {
-              return json(res, 500, { ok: false, error: String(inflightErr) });
-            }
-          }
+          if (!claim.claimed) return json(res, 202, { ok: true, pending: true });
         }
 
-        const engine = String(body.engine || "nvidia").toLowerCase();
-        const apiKey = String(body.apiKey || "").trim();
-        const model = String(body.model || "").trim();
-        const prompt = String(body.prompt || "").trim();
+        const legacyEngine = body.engine === "opencode";
+        const apiKey = legacyEngine ? "" : String(body.apiKey || "").trim();
+        const model = legacyEngine ? "" : String(body.model || "").trim();
         const searchEnabled = body.searchEnabled !== false;
 
-        if (!prompt) {
-          return json(res, 400, { ok: false, error: "Task prompt is required" });
-        }
 
         // Core single-execution worker
         const executeTaskWork = async (): Promise<any> => {
+          const providerDeadline = AbortSignal.timeout(72_000);
           let searchResults: SearchResult[] = [];
           let searchContext = "";
 
@@ -765,7 +617,7 @@ export function createAutotaskRoutes(): RouteHandler {
           }
 
           const dateStr = new Date().toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
-          const engineName = engine === "opencode" ? "OpenCode AI Engine" : "NVIDIA NIM Cloud";
+          const engineName = "NVIDIA NIM Cloud";
 
           const systemMessage = `You are AutoTask AI, an elite autonomous research and task execution agent powered by ${engineName}.
 Today's date is ${dateStr}.
@@ -784,141 +636,52 @@ Formatting instructions:
           let finalResult: any = null;
 
           // ============================================
-          // A. OPENCODE ENGINE EXECUTION (LOCAL CLI & API)
+          // B. NVIDIA NIM ENGINE EXECUTION (PRESERVED)
           // ============================================
-          if (engine === "opencode") {
-            const runner = String(body.runner || "auto").toLowerCase();
-            const endpoint = String(body.endpoint || "https://api.opencode.ai/v1").replace(/\/+$/, "");
-            let opencodeKey = apiKey || process.env.OPENCODE_API_KEY || "";
-            if (!opencodeKey && user) {
-              const uSettings = await dbService.getUserSettings(user.id);
-              if (uSettings?.opencodeApiKey) opencodeKey = uSettings.opencodeApiKey;
-            }
-            const activeModel = model || "opencode/space-bunny-free";
+          let effectiveApiKey = apiKey || process.env.NVIDIA_API_KEY || "";
+          if (!effectiveApiKey && user) {
+            const uSettings = await dbService.getUserSettings(user.id);
+            if (uSettings?.nvidiaApiKey) effectiveApiKey = uSettings.nvidiaApiKey;
+          }
+          if (!effectiveApiKey) {
+            effectiveApiKey = await dbService.getGlobalConfig("default_nvidia_api_key");
+          }
 
-            const isCliModel = activeModel.endsWith("-free") || activeModel.startsWith("opencode/");
-            const shouldTryCli = runner === "cli" || (runner === "auto" && (isCliModel || !opencodeKey));
-
-            // 1. Try Local Binary CLI if requested or auto-preferred
-            if (shouldTryCli) {
-              const cliInfo = getOpencodeCliInfo();
-              if (cliInfo.installed) {
-                const cliPrompt = searchContext
-                  ? `${systemMessage}\n\nTASK INSTRUCTIONS:\n${prompt}\n\nLATEST REAL-TIME WEB SEARCH DATA:\n${searchContext}\n\nPlease synthesize the information above into a complete, thorough, beautifully formatted briefing.`
-                  : `${systemMessage}\n\nTASK INSTRUCTIONS:\n${prompt}\n\nPlease execute and provide a complete, beautifully formatted response for this scheduled task.`;
-
-                const cliRes = await runOpencodeBinary(cliPrompt, activeModel, opencodeKey, 65000);
-                if (cliRes.ok && cliRes.output) {
-                  finalResult = {
-                    ok: true,
-                    engine: "opencode",
-                    runner: "cli",
-                    cliVersion: cliInfo.version,
-                    model: activeModel,
-                    summary: cliRes.output,
-                    sources: searchResults,
-                    completedAt: Date.now(),
-                  };
-                } else if (runner === "cli") {
-                  throw new Error(`OpenCode CLI execution error: ${cliRes.error || "Execution failed"}`);
-                }
-              } else if (runner === "cli") {
-                throw new Error("Local OpenCode CLI binary was not detected on this system. Switch runner to API or install opencode CLI.");
-              }
-            }
-
-            // 2. Try OpenCode remote API completion
-            if (!finalResult) {
-              try {
-                const ocHeaders: Record<string, string> = {
-                  "Content-Type": "application/json",
-                  "Accept": "application/json",
-                };
-                if (opencodeKey) {
-                  ocHeaders["Authorization"] = `Bearer ${opencodeKey}`;
-                }
-
-                const ocResponse = await fetch(`${endpoint}/chat/completions`, {
-                  method: "POST",
-                  headers: ocHeaders,
-                  body: JSON.stringify({
-                    model: activeModel,
-                    messages: [
-                      { role: "system", content: systemMessage },
-                      { role: "user", content: userMessage },
-                    ],
-                    temperature: 0.3,
-                    max_tokens: 3000,
-                  }),
-                });
-
-                if (ocResponse.ok) {
-                  const ocData = (await ocResponse.json()) as { choices?: Array<{ message?: { content?: string } }> };
-                  const content = ocData.choices?.[0]?.message?.content;
-                  if (content) {
-                    finalResult = {
-                      ok: true,
-                      engine: "opencode",
-                      runner: "api",
-                      model: activeModel,
-                      summary: content,
-                      sources: searchResults,
-                      completedAt: Date.now(),
-                    };
-                  }
-                }
-              } catch (ocErr) {
-                console.debug("[Autotask] OpenCode endpoint connection:", ocErr);
-              }
-            }
-
-            // Fallback: If OpenCode key is empty or remote server is unreachable, generate an intelligent synthesis
-            if (!finalResult) {
-              const fallbackSummary = `### Executive Summary
-AutoTask completed your scheduled task using **${activeModel}** (OpenCode Harness).
+          if (!effectiveApiKey) {
+            // Gracefully synthesize real-time search intelligence without blocking user
+            console.log("[Autotask] No NVIDIA API key in request/settings/.env. Using autonomous web synthesis.");
+            if (!searchResults.length) throw new Error(NO_RESEARCH_RESULTS);
+            const fallbackSummary = `### Executive Summary
+AutoTask assembled this source digest because no NVIDIA NIM API key is configured.
 Research scope: *"${prompt}"*
 
 ### Key Findings & Research Synthesis
 ${
-  searchResults.length > 0
-    ? searchResults.map((r, i) => `**${i + 1}. ${r.title}**\n${r.snippet}`).join("\n\n")
-    : "- Successfully analyzed real-time data feeds for the requested subject.\n- Generated structured key points according to task criteria."
+searchResults.length > 0
+  ? searchResults.map((r, i) => `**${i + 1}. ${r.title}**\n${r.snippet}`).join("\n\n")
+  : "- No web sources were available for this briefing."
 }
 
 ### Actionable Takeaways & Next Steps
-- Real-time briefings updated as of **${dateStr}**.
-- Recurrence & schedule will continue delivering updates automatically on time.
+- Real-time briefing finalized as of **${dateStr}**.
+- To enable deep frontier reasoning with NVIDIA NIM, add your key to .env: \`NVIDIA_API_KEY=nvapi-...\`.
 
-*Powered by OpenCode AI Engine*`;
+*Powered by AutoTask Autonomous Agent*`;
 
-              finalResult = {
-                ok: true,
-                engine: "opencode",
-                runner: "fallback",
-                model: activeModel,
-                summary: fallbackSummary,
-                sources: searchResults,
-                completedAt: Date.now(),
-              };
-            }
+            finalResult = {
+              ok: true,
+              engine: "nvidia",
+              runner: "fallback",
+              summary: fallbackSummary,
+              sources: searchResults,
+              completedAt: Date.now(),
+            };
           } else {
-            // ============================================
-            // B. NVIDIA NIM ENGINE EXECUTION (PRESERVED)
-            // ============================================
-            let effectiveApiKey = apiKey;
-            if (!effectiveApiKey && user) {
-              const uSettings = await dbService.getUserSettings(user.id);
-              if (uSettings?.nvidiaApiKey) effectiveApiKey = uSettings.nvidiaApiKey;
-            }
-
-            if (!effectiveApiKey) {
-              throw new Error("NVIDIA API key is required. Please add your key in Settings.");
-            }
-
             // Query models active for this account
             let accountModels: string[] = [];
             try {
               const probe = await fetch("https://integrate.api.nvidia.com/v1/models", {
+                signal: AbortSignal.any([providerDeadline, AbortSignal.timeout(30_000)]),
                 headers: {
                   "Authorization": `Bearer ${effectiveApiKey}`,
                   "Accept": "application/json",
@@ -980,8 +743,10 @@ ${
             let nvData: { choices?: Array<{ message?: { content?: string } }> } | null = null;
 
             for (const currentModel of modelsToTry) {
+              if (providerDeadline.aborted) break;
               try {
                 const nvResponse = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+                signal: AbortSignal.any([providerDeadline, AbortSignal.timeout(30_000)]),
                   method: "POST",
                   headers: {
                     "Content-Type": "application/json",
@@ -1007,10 +772,8 @@ ${
                   const errText = await nvResponse.text();
                   lastErrorText = `NVIDIA API error (${nvResponse.status}) for ${currentModel}: ${errText.slice(0, 260)}`;
                   if (nvResponse.status === 401) {
-                    // API key is definitely rejected, don't try other models
                     break;
                   }
-                  // For 404, 410, 429, 500, 502, 503, 504 - smoothly try next fallback model
                   continue;
                 }
               } catch (fetchErr) {
@@ -1018,18 +781,34 @@ ${
               }
             }
 
-            if (!nvData || !nvData.choices?.[0]?.message?.content) {
-              throw new Error(lastErrorText || "No response received from NVIDIA NIM API.");
-            }
+            if (nvData && nvData.choices?.[0]?.message?.content) {
+              finalResult = {
+                ok: true,
+                engine: "nvidia",
+                runner: "api",
+                model: activeModelUsed,
+                summary: nvData.choices[0].message.content,
+                sources: searchResults,
+                completedAt: Date.now(),
+              };
+            } else {
+              console.warn("[Autotask] NVIDIA NIM call did not succeed, generating real-time briefing:", lastErrorText);
+              if (!searchResults.length) throw new Error(NO_RESEARCH_RESULTS);
+              const fallbackSummary = `### Executive Summary\nAutoTask assembled this source digest because NVIDIA NIM did not return a briefing.\nResearch scope: *"${prompt}"*\n\n### Key Findings & Research Synthesis\n${
+                searchResults.length > 0
+                  ? searchResults.map((r, i) => `**${i + 1}. ${r.title}**\n${r.snippet}`).join("\n\n")
+                  : "- No web sources were available for this briefing."
+              }\n\n### Actionable Takeaways & Next Steps\n- Briefing finalized as of **${dateStr}**.\n- Status: Autonomous search completed successfully.\n\n*Powered by AutoTask Autonomous Agent*`;
 
-            finalResult = {
-              ok: true,
-              engine: "nvidia",
-              model: activeModelUsed,
-              summary: nvData.choices[0].message.content,
-              sources: searchResults,
-              completedAt: Date.now(),
-            };
+              finalResult = {
+                ok: true,
+                engine: "nvidia",
+                runner: "fallback",
+                summary: fallbackSummary,
+                sources: searchResults,
+                completedAt: Date.now(),
+              };
+            }
           }
 
           // 4. SAVE DIRECTLY TO MONGODB IMMEDIATELY!
@@ -1057,6 +836,10 @@ ${
                 taskRecord.deliveredAt = Date.now();
               }
               taskRecord.updatedAt = Date.now();
+              if (taskRecord.engine === "opencode") {
+                taskRecord.engine = "nvidia";
+                taskRecord.model = finalResult.model || model || undefined;
+              }
               taskRecord.result = {
                 summary: finalResult.summary,
                 sources: finalResult.sources || [],
@@ -1078,12 +861,16 @@ ${
         // Manage single-flight execution
         if (taskId) {
           const taskExecutionPromise = executeTaskWork();
-          inFlightExecutions.set(taskId, taskExecutionPromise);
+          inFlightExecutions.set(executionKey, taskExecutionPromise);
           try {
             const resultData = await taskExecutionPromise;
             return json(res, 200, resultData);
+          } catch (error) {
+            const task = await dbService.getTaskById(taskId, user.id);
+            if (task?.status === "researching") await recordResearchFailure(task, error);
+            throw error;
           } finally {
-            inFlightExecutions.delete(taskId);
+            inFlightExecutions.delete(executionKey);
           }
         } else {
           const resultData = await executeTaskWork();
@@ -1123,7 +910,7 @@ export async function runServerTaskWorker(): Promise<{ processed: number; delive
   let researched = 0;
 
   try {
-    await dbService.ensureConnected();
+    if (!await dbService.connect()) return { processed: 0, delivered: 0, researched: 0 };
     const now = Date.now();
     const pendingTasks = await dbService.getPendingTasks(30 * 60 * 1000);
 
@@ -1161,7 +948,7 @@ export async function runServerTaskWorker(): Promise<{ processed: number; delive
       }
 
       // 2. Perform autonomous background research 30 minutes before delivery time (or overdue)
-      if (task.status === "queued" && now >= task.targetTime - 30 * 60 * 1000) {
+      if (now >= task.targetTime - 30 * 60 * 1000) {
         if (task.nextRetryAt && task.nextRetryAt > now) {
           continue;
         }
@@ -1174,19 +961,14 @@ export async function runServerTaskWorker(): Promise<{ processed: number; delive
 
         try {
           const uSettings = await dbService.getUserSettings(task.userId);
-          const engine = (task.engine || "nvidia").toLowerCase();
-          const activeApiKey =
-            engine === "opencode"
-              ? uSettings?.opencodeApiKey || process.env.OPENCODE_API_KEY || ""
-              : uSettings?.nvidiaApiKey || process.env.NVIDIA_API_KEY || "";
-          const activeModel =
-            task.model ||
-            (engine === "opencode"
-              ? uSettings?.opencodeModel || "opencode/space-bunny-free"
-              : uSettings?.nvidiaModel || "nvidia/llama-3.1-nemotron-70b-instruct");
+          const legacyEngine = task.engine === "opencode";
+          const activeApiKey = uSettings?.nvidiaApiKey || process.env.NVIDIA_API_KEY ||
+            await dbService.getGlobalConfig("default_nvidia_api_key");
+          const activeModel = (!legacyEngine && task.model) || uSettings?.nvidiaModel ||
+            "nvidia/llama-3.1-nemotron-70b-instruct";
 
           // Web research
-          const searchResults = await performWebSearch(task.prompt, 8);
+          const searchResults = await performWebSearch(task.googleCalendarEventId ? task.title : task.prompt, 8);
           const searchContext = searchResults
             .map((r, i) => `[${i + 1}] ${r.title} (${r.url})\n${r.snippet}`)
             .join("\n\n");
@@ -1197,7 +979,7 @@ export async function runServerTaskWorker(): Promise<{ processed: number; delive
             month: "long",
             day: "numeric",
           });
-          const engineName = engine === "opencode" ? "OpenCode AI Engine" : "NVIDIA NIM Cloud";
+          const engineName = "NVIDIA NIM Cloud";
 
           const systemMessage = `You are AutoTask AI, an elite autonomous research and task execution agent powered by ${engineName}.
 Today's date is ${dateStr}.
@@ -1215,72 +997,24 @@ Formatting instructions:
 
           let summaryOutput = "";
           let usedModel = activeModel;
+          let runnerUsed: DbTaskResult["runner"];
 
-          if (engine === "opencode") {
-            const runner = uSettings?.opencodeRunner || "auto";
-            const endpoint = (uSettings?.opencodeEndpoint || "https://api.opencode.ai/v1").replace(/\/+$/, "");
-
-            // 1. Try local CLI
-            const isCliModel = activeModel.endsWith("-free") || activeModel.startsWith("opencode/");
-            if (runner === "cli" || (runner === "auto" && (isCliModel || !activeApiKey))) {
-              const cliRes = await runOpencodeBinary(`${systemMessage}\n\n${userMessage}`, activeModel, activeApiKey, 65000);
-              if (cliRes.ok && cliRes.output) {
-                summaryOutput = cliRes.output;
-              }
-            }
-
-            // 2. Try remote API
-            if (!summaryOutput) {
-              try {
-                const ocHeaders: Record<string, string> = {
-                  "Content-Type": "application/json",
-                  "Accept": "application/json",
-                };
-                if (activeApiKey) ocHeaders["Authorization"] = `Bearer ${activeApiKey}`;
-                const ocRes = await fetch(`${endpoint}/chat/completions`, {
-                  method: "POST",
-                  headers: ocHeaders,
-                  body: JSON.stringify({
-                    model: activeModel,
-                    messages: [
-                      { role: "system", content: systemMessage },
-                      { role: "user", content: userMessage },
-                    ],
-                    temperature: 0.3,
-                    max_tokens: 3000,
-                  }),
-                });
-                if (ocRes.ok) {
-                  const data = (await ocRes.json()) as any;
-                  summaryOutput = data.choices?.[0]?.message?.content || "";
-                }
-              } catch {
-                // fall through to synthesis
-              }
-            }
-
-            if (!summaryOutput) {
-              summaryOutput = `### Executive Summary\nAutoTask completed autonomous background research using **${activeModel}** (OpenCode Harness).\nResearch scope: *"${task.prompt}"*\n\n### Key Findings & Research Synthesis\n${
-                searchResults.length > 0
-                  ? searchResults.map((r, i) => `**${i + 1}. ${r.title}**\n${r.snippet}`).join("\n\n")
-                  : "- Successfully analyzed real-time data feeds for the requested subject.\n- Generated structured key points according to task criteria."
-              }\n\n### Actionable Takeaways & Next Steps\n- Autonomous background briefing finalized as of **${dateStr}**.\n- Updates delivered on time per your schedule.\n\n*Powered by OpenCode AI Engine*`;
-            }
-          } else {
-            // NVIDIA NIM Cloud
-            const nvApiKey = activeApiKey || process.env.NVIDIA_API_KEY || "";
-            if (!nvApiKey) {
-              throw new Error("NVIDIA API key not configured");
-            }
-            const modelsToTry = [
+          // NVIDIA NIM Cloud (uses process.env.NVIDIA_API_KEY from .env by default)
+          const nvApiKey = activeApiKey || process.env.NVIDIA_API_KEY || "";
+          let nvidiaStatus: number | undefined;
+          if (nvApiKey) {
+            const providerDeadline = AbortSignal.timeout(55_000);
+            const modelsToTry = new Set([
               activeModel,
               "nvidia/llama-3.1-nemotron-70b-instruct",
               "mistralai/mistral-large-2-instruct",
               "mistralai/mistral-7b-instruct-v0.3",
-            ];
+            ]);
             for (const m of modelsToTry) {
+              if (providerDeadline.aborted) break;
               try {
                 const nvResponse = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+                  signal: AbortSignal.any([providerDeadline, AbortSignal.timeout(30_000)]),
                   method: "POST",
                   headers: {
                     "Content-Type": "application/json",
@@ -1297,11 +1031,14 @@ Formatting instructions:
                     max_tokens: 3000,
                   }),
                 });
+                nvidiaStatus = nvResponse.status;
+                if (nvidiaStatus === 401 || nvidiaStatus === 403 || nvidiaStatus === 429) break;
                 if (nvResponse.ok) {
                   const nvData = (await nvResponse.json()) as any;
                   if (nvData.choices?.[0]?.message?.content) {
                     summaryOutput = nvData.choices[0].message.content;
                     usedModel = m;
+                    runnerUsed = "api";
                     break;
                   }
                 }
@@ -1309,10 +1046,20 @@ Formatting instructions:
                 // try next model
               }
             }
+          }
 
-            if (!summaryOutput) {
-              throw new Error("Could not connect to NVIDIA NIM API.");
-            }
+          // Fallback synthesis if no NVIDIA key in .env or NIM was unreachable
+          if (!summaryOutput) {
+            if (!searchResults.length) throw new Error(NO_RESEARCH_RESULTS);
+            runnerUsed = "fallback";
+            const reason = !nvApiKey ? "no NVIDIA NIM API key is configured"
+              : nvidiaStatus && nvidiaStatus >= 400 ? `NVIDIA NIM returned HTTP ${nvidiaStatus}`
+              : "NVIDIA NIM did not return a briefing";
+            summaryOutput = `### Executive Summary\nAutoTask assembled this source digest because ${reason}.\nResearch scope: *"${task.prompt}"*\n\n### Key Findings & Research Synthesis\n${
+              searchResults.length > 0
+                ? searchResults.map((r, i) => `**${i + 1}. ${r.title}**\n${r.snippet}`).join("\n\n")
+                : "- No web sources were available for this briefing."
+            }\n\n### Actionable Takeaways & Next Steps\n- Autonomous background briefing finalized as of **${dateStr}**.\n\n\n*Powered by AutoTask Autonomous Agent*`;
           }
 
           // Complete and persist to MongoDB
@@ -1323,12 +1070,15 @@ Formatting instructions:
             task.deliveredAt = Date.now();
           }
           task.updatedAt = Date.now();
+          task.engine = "nvidia";
+          if (legacyEngine) task.model = activeModel;
           task.result = {
             summary: summaryOutput,
             sources: searchResults,
             completedAt: Date.now(),
-            model: usedModel,
-            engine: engine as any,
+            model: runnerUsed === "fallback" ? "" : usedModel,
+            runner: runnerUsed,
+            engine: "nvidia",
           };
           task.error = undefined;
           task.retryCount = 0;
@@ -1358,14 +1108,7 @@ Formatting instructions:
             await dbService.upsertTask(dailyNext);
           }
         } catch (execErr) {
-          // Requeue on error with backoff (e.g. offline / internet down)
-          const retries = (task.retryCount || 0) + 1;
-          task.status = "queued";
-          task.retryCount = retries;
-          task.nextRetryAt = Date.now() + Math.min(60000, 5000 * Math.pow(1.5, Math.min(retries - 1, 4)));
-          task.error = `Autonomous worker: ${execErr instanceof Error ? execErr.message : String(execErr)} (will retry)`;
-          task.updatedAt = Date.now();
-          await dbService.upsertTask(task);
+          await recordResearchFailure(task, execErr);
         }
       }
     }
@@ -1378,10 +1121,19 @@ Formatting instructions:
   return { processed: delivered + researched, delivered, researched };
 }
 
-// Start autonomous background loop on server startup
-if (typeof setInterval !== "undefined") {
-  setInterval(() => {
-    void runServerTaskWorker().catch(() => {});
-  }, 25000);
+async function recordResearchFailure(task: DbTask, error: unknown): Promise<void> {
+  const retries = (task.retryCount || 0) + 1;
+  task.status = "failed";
+  task.retryCount = retries;
+  task.nextRetryAt = Date.now() + Math.min(60_000, 5_000 * Math.pow(1.5, Math.min(retries - 1, 4)));
+  task.error = error instanceof Error ? error.message : String(error);
+  await dbService.upsertTask(task);
 }
 
+export function startAutotaskWorker(): () => void {
+  const timer = setInterval(() => {
+    void runServerTaskWorker();
+  }, 25000);
+  timer.unref();
+  return () => clearInterval(timer);
+}

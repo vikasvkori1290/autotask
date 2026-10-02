@@ -127,6 +127,17 @@ export async function scheduleDeliveryNotification(task: AutoTask): Promise<void
       }
       const notifId = Math.abs(hash) || Math.floor(Math.random() * 2000000000);
 
+      // Ensure high-priority notification channel is created for Android 8.0-15
+      await LocalNotifications.createChannel({
+        id: "autotask_deliveries",
+        name: "AutoTask Scheduled Deliveries",
+        description: "Alerts for scheduled research briefings and task completions",
+        importance: 5,
+        visibility: 1,
+        sound: "beep.wav",
+        vibration: true,
+      }).catch(() => {});
+
       await LocalNotifications.schedule({
         notifications: [
           {
@@ -134,6 +145,7 @@ export async function scheduleDeliveryNotification(task: AutoTask): Promise<void
             title: `AutoTask Delivered: ${task.title}`,
             body: `Your scheduled briefing for ${targetTimeStr} is ready. Tap to view full research response.`,
             schedule: { at: new Date(task.targetTime), allowWhileIdle: true },
+            channelId: "autotask_deliveries",
             largeIcon: "res://drawable/ic_launcher",
             smallIcon: "res://drawable/ic_launcher",
             extra: {

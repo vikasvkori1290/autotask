@@ -1,13 +1,12 @@
 import { useState } from "react";
+import { GoogleCalendarConnector } from "./GoogleCalendarConnector";
 import {
   Boxes,
   CheckCircle2,
   ExternalLink,
   RefreshCw,
   X,
-  Calendar as CalendarIcon,
   Cpu,
-  Code2,
   Webhook,
   MessageSquare,
   Github,
@@ -16,15 +15,13 @@ import {
 import {
   getNvidiaApiKey,
   getNvidiaModel,
-  getOpencodeApiKey,
-  getOpencodeModel,
 } from "../../lib/autotask/settings";
 
 interface ConnectorsModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onSignInAgain: () => void;
   onOpenNvidiaModal: () => void;
-  onOpenOpencodeModal?: () => void;
 }
 
 interface ConnectorItem {
@@ -42,8 +39,8 @@ interface ConnectorItem {
 export function ConnectorsModal({
   isOpen,
   onClose,
+  onSignInAgain,
   onOpenNvidiaModal,
-  onOpenOpencodeModal,
 }: ConnectorsModalProps) {
   const [activeCategory, setActiveCategory] = useState<string>("all");
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -52,8 +49,6 @@ export function ConnectorsModal({
 
   const nvidiaKey = getNvidiaApiKey();
   const nvidiaModel = getNvidiaModel();
-  const opencodeKey = getOpencodeApiKey();
-  const opencodeModel = getOpencodeModel();
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -74,31 +69,6 @@ export function ConnectorsModal({
         onClose();
         onOpenNvidiaModal();
       },
-    },
-    {
-      id: "opencode",
-      name: "OpenCode AI Engine",
-      description: "OpenCode harness supporting local CLI binary, Zen, Go, and community models.",
-      category: "ai",
-      icon: Code2,
-      status: opencodeKey ? "connected" : "ready",
-      details: `Active Model: ${opencodeModel}`,
-      actionText: "Configure OpenCode",
-      onClick: () => {
-        onClose();
-        onOpenOpencodeModal?.();
-      },
-    },
-    {
-      id: "google-calendar",
-      name: "Google Calendar Sync",
-      description: "Bidirectional sync for schedule blocks, task timeframes, and calendar alerts.",
-      category: "calendar",
-      icon: CalendarIcon,
-      status: "connected",
-      details: "Native Calendar View Active",
-      actionText: "Sync Status",
-      onClick: () => showToast("Google Calendar sync is active and healthy!"),
     },
     {
       id: "webhooks",
@@ -221,6 +191,7 @@ export function ConnectorsModal({
 
         {/* Connectors Grid */}
         <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-3">
+          {(activeCategory === "all" || activeCategory === "calendar") && <GoogleCalendarConnector onSignInAgain={onSignInAgain} />}
           {filtered.map((item) => {
             const Icon = item.icon;
             const isConnected = item.status === "connected";

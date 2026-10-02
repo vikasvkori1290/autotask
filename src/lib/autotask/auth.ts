@@ -35,6 +35,13 @@ export async function restoreSession(): Promise<AutotaskUser | null> {
       body: JSON.stringify({ token }),
     });
 
+    if (getSessionToken() !== token) return getCurrentUser();
+    if (res.status === 401) {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(TOKEN_KEY);
+      return null;
+    }
+
     if (res.ok) {
       const data = await res.json();
       if (data.ok && data.user) {
@@ -83,6 +90,9 @@ export async function signUp(
       }
       if (data.token) {
         localStorage.setItem(TOKEN_KEY, data.token);
+      }
+      if (data.settings) {
+        applyCloudSettings(data.settings);
       }
       return { ok: true, user: data.user };
     }

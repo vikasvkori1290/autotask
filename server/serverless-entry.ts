@@ -1,4 +1,4 @@
-import { createAutotaskRoutes, runServerTaskWorker } from "./routes/autotask.ts";
+import { createAutotaskRoutes } from "./routes/autotask.ts";
 import { dbService } from "./autotask-db.ts";
 import { readBody } from "./harness/http.ts";
 
@@ -32,17 +32,13 @@ export default async function handler(req: any, res: any) {
       res.end(JSON.stringify(data));
     };
 
-    await dbService.ensureConnected();
-
-    // Trigger autonomous worker cycle on every serverless ping in background
-    void runServerTaskWorker().catch(() => {});
-
     if (path === "/" || path === "/api" || path === "/api/health") {
+      const connected = await dbService.connect();
       const dbStatus = dbService.getStatus();
-      return sendJson(200, {
-        ok: true,
+      return sendJson(connected ? 200 : 503, {
+        ok: connected,
         service: "AutoTask Serverless Backend",
-        status: "online",
+        status: connected ? "online" : "database_unavailable",
         databaseConnected: dbStatus.connected,
         databaseMode: dbStatus.mode,
         databaseError: dbStatus.lastError,

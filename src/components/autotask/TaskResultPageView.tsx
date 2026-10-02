@@ -62,9 +62,9 @@ export function TaskResultPageView({ task, onBack, onDelete }: TaskResultPageVie
     if (t) {
       t.status = "queued";
       t.error = undefined;
+      t.nextRetryAt = undefined;
+      t.updatedAt = Date.now();
       saveTasks(all);
-      task.status = "queued";
-      task.error = undefined;
     }
   };
 
@@ -195,11 +195,11 @@ export function TaskResultPageView({ task, onBack, onDelete }: TaskResultPageVie
                   ? "Local CLI"
                   : task.result.runner === "api"
                   ? "Cloud API"
-                  : "Fallback"}
+                  : "Source digest"}
               </span>
             )}
 
-            {(task.result?.model || task.model) && (
+            {task.result?.runner !== "fallback" && (task.result?.model || task.model) && (
               <span className="text-slate-400 font-mono text-[11px] truncate max-w-[200px]">
                 • {task.result?.model || task.model}
               </span>
@@ -272,7 +272,7 @@ export function TaskResultPageView({ task, onBack, onDelete }: TaskResultPageVie
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <span className="text-xs font-bold uppercase tracking-wider text-indigo-700 flex items-center gap-1.5">
                 <Sparkles className="size-4" />
-                Comprehensive AI Briefing
+                {task.result.runner === "fallback" ? "Source Digest" : "AI Briefing"}
               </span>
               <span className="text-xs text-slate-400 font-medium">
                 {task.result.summary.split(/\s+/).length} words

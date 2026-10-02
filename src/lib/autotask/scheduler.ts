@@ -2,11 +2,6 @@ import {
   getNvidiaApiKey,
   getNvidiaModel,
   setNvidiaModel,
-  getOpencodeApiKey,
-  getOpencodeModel,
-  getOpencodeEndpoint,
-  getOpencodeRunner,
-  syncSettingsFromServer,
 } from "./settings.ts";
 import { sendTaskNotification, scheduleDeliveryNotification } from "./notifications.ts";
 import { getSessionToken, getCurrentUser } from "./auth.ts";
@@ -47,6 +42,7 @@ export interface AutoTask {
   notifiedDelivered?: boolean;
   retryCount?: number;
   nextRetryAt?: number;
+  googleCalendarEventId?: string;
 }
 
 const TASKS_STORAGE = "autotask_calendar_tasks";
@@ -58,8 +54,12 @@ const DELETED_IDS_STORAGE = "autotask_deleted_ids";
 
 export function getTasks(): AutoTask[] {
   try {
-    const raw = localStorage.getItem(TASKS_STORAGE);
-    return raw ? JSON.parse(raw) : [];
+    const userId = getCurrentUser()?.id;
+    if (!userId) return [];
+    const raw = localStorage.getItem(TASKS_STORAGE + ":" + userId);
+    if (raw) return JSON.parse(raw);
+    const legacy = localStorage.getItem(TASKS_STORAGE);
+    return legacy ? (JSON.parse(legacy) as AutoTask[]).filter((task) => task.userId === userId) : [];
   } catch {
     return [];
   }
@@ -67,7 +67,8 @@ export function getTasks(): AutoTask[] {
 
 export function saveTasks(tasks: AutoTask[]): void {
   try {
-    localStorage.setItem(TASKS_STORAGE, JSON.stringify(tasks));
+    const userId = getCurrentUser()?.id;
+    if (userId) localStorage.setItem(TASKS_STORAGE + ":" + userId, JSON.stringify(tasks));
   } catch (err) {
     console.error("Failed to save tasks", err);
   }
@@ -75,7 +76,8 @@ export function saveTasks(tasks: AutoTask[]): void {
 
 function getDeletedIds(): string[] {
   try {
-    const raw = localStorage.getItem(DELETED_IDS_STORAGE);
+    const userId = getCurrentUser()?.id;
+    const raw = userId ? localStorage.getItem(DELETED_IDS_STORAGE + ":" + userId) : null;
     return raw ? JSON.parse(raw) : [];
   } catch {
     return [];
@@ -83,15 +85,18 @@ function getDeletedIds(): string[] {
 }
 
 function addDeletedId(id: string): void {
+  const userId = getCurrentUser()?.id;
+  if (!userId) return;
   const ids = getDeletedIds();
   if (!ids.includes(id)) {
     ids.push(id);
-    localStorage.setItem(DELETED_IDS_STORAGE, JSON.stringify(ids));
+    localStorage.setItem(DELETED_IDS_STORAGE + ":" + userId, JSON.stringify(ids));
   }
 }
 
 function clearDeletedIds(): void {
-  localStorage.removeItem(DELETED_IDS_STORAGE);
+  const userId = getCurrentUser()?.id;
+  if (userId) localStorage.removeItem(DELETED_IDS_STORAGE + ":" + userId);
 }
 
 // =============================================
@@ -125,12 +130,15 @@ export async function syncTasksWithServer(): Promise<AutoTask[]> {
     const res = await autotaskFetch("/api/autotask/tasks/sync", {
       method: "POST",
       headers: getAuthHeaders(),
-      body: JSON.stringify({ tasks: localTasks, deletedIds }),
+      body: JSON.stringify({
+        tasks: localTasks.map((task) => task.status === "researching" ? { ...task, status: "queued" } : task),
+        deletedIds,
+      }),
     });
 
     if (res.ok) {
       const data = await res.json();
-      if (data.ok && Array.isArray(data.tasks)) {
+      if (data.ok && Array.isArray(data.tasks) && getSessionToken() === token) {
         saveTasks(data.tasks);
         clearDeletedIds();
         return data.tasks;
@@ -291,7 +299,8 @@ export function startBackgroundRunner(onUpdate: (tasks: AutoTask[]) => void): ()
   });
 
   const tick = async () => {
-    if (!active) return;
+    const token = getSessionToken();
+    if (!active || !token) return;
     let tasks = getTasks();
     let hasChanges = false;
     const now = Date.now();
@@ -302,6 +311,7 @@ export function startBackgroundRunner(onUpdate: (tasks: AutoTask[]) => void): ()
       syncCounter = 0;
       try {
         const synced = await syncTasksWithServer();
+        if (!active || getSessionToken() !== token) return;
         if (synced.length > 0 || tasks.length > 0) {
           tasks = synced;
           onUpdate([...tasks]);
@@ -360,7 +370,7 @@ export function startBackgroundRunner(onUpdate: (tasks: AutoTask[]) => void): ()
     // OR immediately if the delivery time has already arrived or passed (late internet reconnection).
     const LEAD_TIME_MS = 30 * 60 * 1000; // 30 minutes
     const queuedTask = tasks.find((t) => {
-      if (t.status === "queued") {
+      if (t.status === "queued" || (t.status === "researching" && now - t.updatedAt >= 90_000)) {
         if (t.nextRetryAt && t.nextRetryAt > now) {
           return false;
         }
@@ -382,7 +392,7 @@ export function startBackgroundRunner(onUpdate: (tasks: AutoTask[]) => void): ()
     }
 
     if (queuedTask && !isRunnerExecuting) {
-      const taskEngine = queuedTask.engine || "nvidia";
+      const wasOpenCode = queuedTask.engine === "opencode";
 
       // Mark locally as researching so this client doesn't pick it up again
       isRunnerExecuting = true;
@@ -391,279 +401,130 @@ export function startBackgroundRunner(onUpdate: (tasks: AutoTask[]) => void): ()
       saveTasks(tasks);
       onUpdate([...tasks]);
 
-      // Claim on server: Check if another device already finished or claimed this task!
-      const serverClaim = await pushTaskToServer(queuedTask);
-      if (serverClaim && (serverClaim.status === "ready" || serverClaim.status === "delivered") && serverClaim.result) {
-        // Another device (mobile or desktop) already completed this task!
-        tasks = getTasks();
-        const existingIdx = tasks.findIndex((t) => t.id === queuedTask.id);
-        if (existingIdx >= 0) {
-          tasks[existingIdx] = serverClaim;
-          saveTasks(tasks);
-          onUpdate([...tasks]);
-        }
-        isRunnerExecuting = false;
-        return;
-      }
+      // NVIDIA / Autonomous AI Execution (Server defaults to process.env.NVIDIA_API_KEY from .env)
+      const apiKey = getNvidiaApiKey();
+      const model = (wasOpenCode ? undefined : queuedTask.model) || getNvidiaModel();
+      let result: TaskResult | null = null;
+      let executionError = "";
 
-      if (serverClaim && serverClaim.status === "researching" && serverClaim.updatedAt && Date.now() - serverClaim.updatedAt < 90000 && serverClaim.updatedAt !== queuedTask.updatedAt) {
-        // Another device is already actively researching this task right now!
-        // Back off and let the other device finish, then sync the result from MongoDB.
-        tasks = getTasks();
-        const existingIdx = tasks.findIndex((t) => t.id === queuedTask.id);
-        if (existingIdx >= 0) {
-          tasks[existingIdx] = serverClaim;
-          saveTasks(tasks);
-          onUpdate([...tasks]);
-        }
-        isRunnerExecuting = false;
-        return;
-      }
+      try {
+        const res = await autotaskFetch("/api/autotask/execute", {
+          method: "POST",
+          signal: AbortSignal.timeout(85_000),
+          headers: getAuthHeaders(),
+          body: JSON.stringify({
+            taskId: queuedTask.id,
+            engine: "nvidia",
+            apiKey: apiKey || undefined, // Server seamlessly uses .env default if not entered in UI
+            model,
+            prompt: queuedTask.prompt,
+            customSearchQuery: queuedTask.googleCalendarEventId ? queuedTask.title : undefined,
+            searchEnabled: true,
+          }),
+        });
 
-      // If OpenCode is chosen
-      if (taskEngine === "opencode") {
-        const opencodeKey = getOpencodeApiKey();
-        const opencodeModel = queuedTask.model || getOpencodeModel();
-        const opencodeEndpoint = getOpencodeEndpoint();
-        let result: TaskResult | null = null;
-        let executionError = "";
+        const data = await res.json().catch(() => null);
 
-        try {
-          const res = await autotaskFetch("/api/autotask/execute", {
-            method: "POST",
-            headers: getAuthHeaders(),
-            body: JSON.stringify({
-              taskId: queuedTask.id,
-              engine: "opencode",
-              runner: getOpencodeRunner(),
-              apiKey: opencodeKey,
-              model: opencodeModel,
-              endpoint: opencodeEndpoint,
-              prompt: queuedTask.prompt,
-              searchEnabled: true,
-            }),
-          });
-
-          const data = await res.json().catch(() => null);
-
-          if (res.ok && data && data.ok) {
-            result = {
-              summary: data.summary,
-              sources: data.sources || [],
-              completedAt: data.completedAt || Date.now(),
-              model: data.model || opencodeModel,
-              engine: "opencode",
-              runner: data.runner,
-            };
-          } else {
-            executionError = (data && data.error) || `OpenCode execution failed (HTTP ${res.status})`;
-          }
-        } catch (serverErr) {
-          executionError = serverErr instanceof Error ? serverErr.message : String(serverErr);
-        }
-
-        tasks = getTasks();
-        const target = tasks.find((t) => t.id === queuedTask.id);
-        if (target) {
-          // If another device already delivered a result while we were running, keep existing ready state
-          if ((target.status === "ready" || target.status === "delivered") && target.result) {
-            isRunnerExecuting = false;
-            return;
-          }
-
-          if (result) {
-            const isLateOrDue = Date.now() >= target.targetTime;
-            target.status = isLateOrDue ? "delivered" : "ready";
-            target.readyAt = Date.now();
-            if (isLateOrDue) {
-              target.deliveredAt = Date.now();
-            }
-            target.updatedAt = Date.now();
-            target.result = result;
-            target.error = undefined;
-            target.retryCount = 0;
-            target.nextRetryAt = undefined;
-
-            if (isLateOrDue) {
-              playDeliveryChime();
-              if (!target.notifiedDelivered) {
-                void sendTaskNotification(target, "delivered");
-                target.notifiedDelivered = true;
-              }
-              if (target.recurrence === "daily") {
-                let nextTarget = target.targetTime + 24 * 60 * 60 * 1000;
-                while (nextTarget <= Date.now()) {
-                  nextTarget += 24 * 60 * 60 * 1000;
-                }
-                const dailyNext: AutoTask = {
-                  id: "task_" + Math.random().toString(36).slice(2, 10),
-                  userId: target.userId,
-                  title: target.title,
-                  prompt: target.prompt,
-                  targetTime: nextTarget,
-                  recurrence: "daily",
-                  engine: target.engine,
-                  model: target.model,
-                  status: "queued",
-                  createdAt: Date.now(),
-                  updatedAt: Date.now(),
-                };
-                tasks.push(dailyNext);
-                void pushTaskToServer(dailyNext);
-                void scheduleDeliveryNotification(dailyNext);
-              }
-            } else if (!target.notifiedReady) {
-              void sendTaskNotification(target, "completed");
-              target.notifiedReady = true;
-            }
-          } else {
-            // Auto-restart on failure with backoff (e.g. offline / internet down)
-            const retries = (target.retryCount || 0) + 1;
-            target.retryCount = retries;
-            target.updatedAt = Date.now();
-            const backoffMs = Math.min(30000, 3000 * Math.pow(1.5, Math.min(retries - 1, 4)));
-            target.nextRetryAt = Date.now() + backoffMs;
-            target.error = `${executionError || "Network offline. AutoTask will research once internet is available."} (Auto-retry #${retries})`;
-            target.status = "queued"; // Stays queued, will retry autonomously
-          }
-          hasChanges = true;
-          void pushTaskToServer(target);
-        }
-
-        isRunnerExecuting = false;
-      } else {
-        // NVIDIA Execution
-        let apiKey = getNvidiaApiKey();
-        if (!apiKey) {
-          const synced = await syncSettingsFromServer();
-          if (synced?.nvidiaApiKey) {
-            apiKey = synced.nvidiaApiKey;
-          }
-        }
-
-        if (apiKey) {
-          const model = queuedTask.model || getNvidiaModel();
-          let result: TaskResult | null = null;
-          let executionError = "";
-
-          try {
-            const res = await autotaskFetch("/api/autotask/execute", {
-              method: "POST",
-              headers: getAuthHeaders(),
-              body: JSON.stringify({
-                taskId: queuedTask.id,
-                engine: "nvidia",
-                apiKey,
-                model,
-                prompt: queuedTask.prompt,
-                searchEnabled: true,
-              }),
-            });
-
-            const data = await res.json().catch(() => null);
-
-            if (res.ok && data && data.ok) {
-              result = {
-                summary: data.summary,
-                sources: data.sources || [],
-                completedAt: data.completedAt || Date.now(),
-                model: data.model || model,
-                engine: "nvidia",
-              };
-              if (data.model && data.model !== model) {
-                setNvidiaModel(data.model);
-              }
-            } else {
-              executionError = (data && data.error) || `NVIDIA execution failed (HTTP ${res.status})`;
-            }
-          } catch (serverErr) {
-            executionError = serverErr instanceof Error ? serverErr.message : String(serverErr);
-          }
-
-          tasks = getTasks();
-          const target = tasks.find((t) => t.id === queuedTask.id);
-
-          if (target) {
-            // If another device already delivered a result while we were running, keep existing ready state
-            if ((target.status === "ready" || target.status === "delivered") && target.result) {
-              isRunnerExecuting = false;
-              return;
-            }
-
-            if (result) {
-              const isLateOrDue = Date.now() >= target.targetTime;
-              target.status = isLateOrDue ? "delivered" : "ready";
-              target.readyAt = Date.now();
-              if (isLateOrDue) {
-                target.deliveredAt = Date.now();
-              }
-              target.updatedAt = Date.now();
-              target.result = result;
-              target.error = undefined;
-              target.retryCount = 0;
-              target.nextRetryAt = undefined;
-
-              if (isLateOrDue) {
-                playDeliveryChime();
-                if (!target.notifiedDelivered) {
-                  void sendTaskNotification(target, "delivered");
-                  target.notifiedDelivered = true;
-                }
-                if (target.recurrence === "daily") {
-                  let nextTarget = target.targetTime + 24 * 60 * 60 * 1000;
-                  while (nextTarget <= Date.now()) {
-                    nextTarget += 24 * 60 * 60 * 1000;
-                  }
-                  const dailyNext: AutoTask = {
-                    id: "task_" + Math.random().toString(36).slice(2, 10),
-                    userId: target.userId,
-                    title: target.title,
-                    prompt: target.prompt,
-                    targetTime: nextTarget,
-                    recurrence: "daily",
-                    engine: target.engine,
-                    model: target.model,
-                    status: "queued",
-                    createdAt: Date.now(),
-                    updatedAt: Date.now(),
-                  };
-                  tasks.push(dailyNext);
-                  void pushTaskToServer(dailyNext);
-                  void scheduleDeliveryNotification(dailyNext);
-                }
-              } else if (!target.notifiedReady) {
-                void sendTaskNotification(target, "completed");
-                target.notifiedReady = true;
-              }
-            } else {
-              // Auto-restart on failure with backoff (e.g. offline / internet down)
-              const retries = (target.retryCount || 0) + 1;
-              target.retryCount = retries;
-              target.updatedAt = Date.now();
-              const backoffMs = Math.min(30000, 3000 * Math.pow(1.5, Math.min(retries - 1, 4)));
-              target.nextRetryAt = Date.now() + backoffMs;
-              target.error = `${executionError || "Network offline. AutoTask will research once internet is available."} (Auto-retry #${retries})`;
-              target.status = "queued"; // Stays queued, will retry autonomously
-            }
-            hasChanges = true;
-            void pushTaskToServer(target);
-          }
-
+        if (res.status === 202 && data?.pending) {
           isRunnerExecuting = false;
+          return;
+        }
+
+        if (res.ok && data && data.ok) {
+          result = {
+            summary: data.summary,
+            sources: data.sources || [],
+            completedAt: data.completedAt || Date.now(),
+            model: data.runner === "fallback" ? "" : data.model || model,
+            engine: data.engine || "nvidia",
+            runner: data.runner,
+          };
+          if (data.model && data.model !== model) {
+            setNvidiaModel(data.model);
+          }
         } else {
-          // No API key configured yet
-          tasks = getTasks();
-          const target = tasks.find((t) => t.id === queuedTask.id);
-          if (target) {
-            target.status = "queued";
-            target.nextRetryAt = Date.now() + 10000;
-            target.error = "NVIDIA API key required. Waiting for key configuration...";
-            hasChanges = true;
-            void pushTaskToServer(target);
-          }
-          isRunnerExecuting = false;
+          executionError = (data && data.error) || `Execution failed (HTTP ${res.status})`;
         }
+      } catch (serverErr) {
+        executionError = serverErr instanceof Error ? serverErr.message : String(serverErr);
       }
+
+      if (!active || getSessionToken() !== token) {
+        isRunnerExecuting = false;
+        return;
+      }
+      tasks = getTasks();
+      const target = tasks.find((t) => t.id === queuedTask.id);
+
+      if (target) {
+        // If another device already delivered a result while we were running, keep existing ready state
+        if ((target.status === "ready" || target.status === "delivered") && target.result) {
+          isRunnerExecuting = false;
+          return;
+        }
+
+        if (result) {
+          const isLateOrDue = Date.now() >= target.targetTime;
+          target.status = isLateOrDue ? "delivered" : "ready";
+          target.engine = "nvidia";
+          if (wasOpenCode) target.model = model;
+          target.readyAt = Date.now();
+          if (isLateOrDue) {
+            target.deliveredAt = Date.now();
+          }
+          target.updatedAt = Date.now();
+          target.result = result;
+          target.error = undefined;
+          target.retryCount = 0;
+          target.nextRetryAt = undefined;
+
+          if (isLateOrDue) {
+            playDeliveryChime();
+            if (!target.notifiedDelivered) {
+              void sendTaskNotification(target, "delivered");
+              target.notifiedDelivered = true;
+            }
+            if (target.recurrence === "daily") {
+              let nextTarget = target.targetTime + 24 * 60 * 60 * 1000;
+              while (nextTarget <= Date.now()) {
+                nextTarget += 24 * 60 * 60 * 1000;
+              }
+              const dailyNext: AutoTask = {
+                id: "task_" + Math.random().toString(36).slice(2, 10),
+                userId: target.userId,
+                title: target.title,
+                prompt: target.prompt,
+                targetTime: nextTarget,
+                recurrence: "daily",
+                engine: target.engine,
+                model: target.model,
+                status: "queued",
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+              };
+              tasks.push(dailyNext);
+              void pushTaskToServer(dailyNext);
+              void scheduleDeliveryNotification(dailyNext);
+            }
+          } else if (!target.notifiedReady) {
+            void sendTaskNotification(target, "completed");
+            target.notifiedReady = true;
+          }
+        } else {
+          // Auto-restart on failure with backoff (e.g. offline / internet down)
+          const retries = (target.retryCount || 0) + 1;
+          target.retryCount = retries;
+          target.updatedAt = Date.now();
+          const backoffMs = Math.min(30000, 3000 * Math.pow(1.5, Math.min(retries - 1, 4)));
+          target.nextRetryAt = Date.now() + backoffMs;
+          target.error = `${executionError || "Network offline. AutoTask will research once internet is available."} (Auto-retry #${retries})`;
+          target.status = "failed";
+        }
+        hasChanges = true;
+        void pushTaskToServer(target);
+      }
+
+      isRunnerExecuting = false;
     }
 
     if (hasChanges) {
