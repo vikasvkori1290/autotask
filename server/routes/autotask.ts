@@ -411,6 +411,7 @@ export function createAutotaskRoutes(): RouteHandler {
 
         task.updatedAt = task.updatedAt || Date.now();
         const saved = await dbService.upsertTask(task);
+        if (!saved) return json(res, 410, { ok: false, error: "This task was deleted." });
         return json(res, 200, { ok: true, task: saved });
       } catch (err) {
         return json(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -570,11 +571,15 @@ export function createAutotaskRoutes(): RouteHandler {
         // 1. If this task is already completed in MongoDB or being researched by another device,
         // NEVER fire a duplicate parallel search or AI request!
         if (taskId) {
+          if (await dbService.isTaskDeleted(taskId, user.id)) {
+            return json(res, 410, { ok: false, error: "This task was deleted." });
+          }
           const claim = await dbService.claimTaskForExecution(taskId, user.id);
           if (claim.task?.googleCalendarRemovedAt !== undefined) {
             return json(res, 410, { ok: false, error: "This Google Calendar event was removed." });
           }
-          if (!claim.claimed && claim.task) {
+          if (!claim.task) return json(res, 404, { ok: false, error: "This task is unavailable." });
+          if (!claim.claimed) {
             // Task has already been completed in MongoDB — return immediately!
             if ((claim.task.status === "ready" || claim.task.status === "delivered") && claim.task.result) {
               return json(res, 200, {
@@ -816,18 +821,8 @@ searchResults.length > 0
           // in MongoDB for that user and task. Neither device will ever need to search again.
           if (taskId && user && finalResult?.ok) {
             try {
-              const existingRecord = await dbService.getTaskById(taskId, user.id);
-              const taskRecord: DbTask = existingRecord || {
-                id: taskId,
-                userId: user.id,
-                title: prompt.slice(0, 40),
-                prompt,
-                targetTime: Date.now(),
-                recurrence: "once",
-                status: "ready",
-                createdAt: Date.now(),
-                updatedAt: Date.now(),
-              };
+              const taskRecord = await dbService.getTaskById(taskId, user.id);
+              if (!taskRecord) return { ok: false, error: "This task is unavailable." };
 
               const isLateOrDue = Date.now() >= taskRecord.targetTime;
               taskRecord.status = isLateOrDue ? "delivered" : "ready";
@@ -864,6 +859,9 @@ searchResults.length > 0
           inFlightExecutions.set(executionKey, taskExecutionPromise);
           try {
             const resultData = await taskExecutionPromise;
+            if (await dbService.isTaskDeleted(taskId, user.id)) {
+              return json(res, 410, { ok: false, error: "This task was deleted." });
+            }
             return json(res, 200, resultData);
           } catch (error) {
             const task = await dbService.getTaskById(taskId, user.id);
@@ -920,7 +918,7 @@ export async function runServerTaskWorker(): Promise<{ processed: number; delive
         task.status = "delivered";
         task.deliveredAt = now;
         task.updatedAt = now;
-        await dbService.upsertTask(task);
+        if (!await dbService.upsertTask(task)) continue;
         delivered++;
 
         // If daily recurrence, schedule tomorrow's iteration in MongoDB
@@ -936,6 +934,7 @@ export async function runServerTaskWorker(): Promise<{ processed: number; delive
             prompt: task.prompt,
             targetTime: nextTarget,
             recurrence: "daily",
+            seriesId: task.seriesId,
             engine: task.engine,
             model: task.model,
             status: "queued",
@@ -1083,7 +1082,7 @@ Formatting instructions:
           task.error = undefined;
           task.retryCount = 0;
           task.nextRetryAt = undefined;
-          await dbService.upsertTask(task);
+          if (!await dbService.upsertTask(task)) continue;
           researched++;
 
           // If daily and delivered, schedule next iteration
@@ -1099,6 +1098,7 @@ Formatting instructions:
               prompt: task.prompt,
               targetTime: nextTarget,
               recurrence: "daily",
+              seriesId: task.seriesId,
               engine: task.engine,
               model: task.model,
               status: "queued",

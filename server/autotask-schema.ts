@@ -23,6 +23,7 @@ const schemas: Record<string, { required: string[]; properties: Document }> = {
     required: ["id", "userId", "title", "prompt", "targetTime", "recurrence", "status", "createdAt", "updatedAt"],
     properties: {
       id: text, userId: text, title: text, prompt: text, targetTime: number, createdAt: number, updatedAt: number,
+      seriesId: text,
       recurrence: { enum: ["once", "daily"] },
       status: { enum: ["queued", "researching", "ready", "delivered", "failed"] },
       engine, model: text, error: text, readyAt: number, deliveredAt: number, googleCalendarEventId: text, googleCalendarRemovedAt: number,
@@ -36,6 +37,10 @@ const schemas: Record<string, { required: string[]; properties: Document }> = {
         },
       },
     },
+  },
+  autotask_task_deletions: {
+    required: ["_id", "from"],
+    properties: { _id: text, from: number },
   },
   user_settings: {
     required: ["userId", "updatedAt"],

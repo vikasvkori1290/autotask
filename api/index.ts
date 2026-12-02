@@ -1,5 +1,5 @@
 // server/google-calendar.ts
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash as createHash2, createHmac, randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 
 // server/autotask-db.ts
 import { MongoClient, MongoServerError as MongoServerError2 } from "mongodb";
@@ -34,6 +34,7 @@ var schemas = {
       targetTime: number,
       createdAt: number,
       updatedAt: number,
+      seriesId: text,
       recurrence: { enum: ["once", "daily"] },
       status: { enum: ["queued", "researching", "ready", "delivered", "failed"] },
       engine,
@@ -60,6 +61,10 @@ var schemas = {
         }
       }
     }
+  },
+  autotask_task_deletions: {
+    required: ["_id", "from"],
+    properties: { _id: text, from: number }
   },
   user_settings: {
     required: ["userId", "updatedAt"],
@@ -110,14 +115,24 @@ async function initializeAutotaskSchema(db) {
   ]);
 }
 
+// shared/autotask-series.ts
+var DAY_MS = 24 * 60 * 6e4;
+function dailySeriesKey(task) {
+  if (task.recurrence !== "daily") return;
+  return task.seriesId ? `series:${task.seriesId}` : `legacy:${JSON.stringify([task.title, task.prompt, task.targetTime % DAY_MS])}`;
+}
+
 // server/autotask-db.ts
-import { scryptSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, scryptSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 var envPath = resolve(process.cwd(), ".env");
 if (!process.env.AUTOTASK_DATA_DIR && existsSync(envPath)) process.loadEnvFile(envPath);
 var RESEARCH_LEASE_MS = 9e4;
 var RETRY_CONNECTION_MS = 15e3;
+function deletionKey(userId, kind, value) {
+  return createHash("sha256").update(JSON.stringify([userId, kind, value])).digest("hex");
+}
 var AutotaskDatabase = class {
   db = null;
   connectPromise = null;
@@ -231,7 +246,32 @@ var AutotaskDatabase = class {
   }
   async getTasksByUser(userId, includeRemoved = false) {
     const db = await this.database();
-    return db.collection("tasks").find({ userId, ...includeRemoved ? {} : { googleCalendarRemovedAt: { $exists: false } } }, { projection: { _id: 0 } }).toArray();
+    const tasks = await db.collection("tasks").find({ userId, ...includeRemoved ? {} : { googleCalendarRemovedAt: { $exists: false } } }, { projection: { _id: 0 } }).toArray();
+    return this.withoutDeletedTasks(tasks);
+  }
+  async withoutDeletedTasks(tasks) {
+    if (tasks.length === 0) return tasks;
+    const db = await this.database();
+    const entries = tasks.map((task) => {
+      const series = dailySeriesKey(task);
+      return {
+        task,
+        idKey: deletionKey(task.userId, "task", task.id),
+        seriesKey: series ? deletionKey(task.userId, "series", series) : void 0
+      };
+    });
+    const keys = [...new Set(entries.flatMap(({ idKey, seriesKey }) => seriesKey ? [idKey, seriesKey] : [idKey]))];
+    const markers = await db.collection("autotask_task_deletions").find({ _id: { $in: keys } }).toArray();
+    const cutoffs = new Map(markers.map(({ _id, from }) => [_id, from]));
+    return entries.filter(
+      ({ task, idKey, seriesKey }) => !cutoffs.has(idKey) && (!seriesKey || !cutoffs.has(seriesKey) || task.status === "delivered" && task.targetTime < cutoffs.get(seriesKey))
+    ).map(({ task }) => task);
+  }
+  async isTaskDeleted(id, userId) {
+    const db = await this.database();
+    if (await db.collection("autotask_task_deletions").findOne({ _id: deletionKey(userId, "task", id) })) return true;
+    const existing = await this.getTaskById(id, userId);
+    return existing !== null && (await this.withoutDeletedTasks([existing])).length === 0;
   }
   async getTaskById(id, userId) {
     const db = await this.database();
@@ -241,7 +281,7 @@ var AutotaskDatabase = class {
     const db = await this.database();
     const now = Date.now();
     const targetTime = { $lte: now + leadTimeMs };
-    return db.collection("tasks").find({
+    const tasks = await db.collection("tasks").find({
       googleCalendarRemovedAt: { $exists: false },
       $or: [
         {
@@ -253,8 +293,10 @@ var AutotaskDatabase = class {
         { status: "ready", targetTime: { $lte: now } }
       ]
     }, { projection: { _id: 0 } }).sort({ targetTime: 1 }).toArray();
+    return this.withoutDeletedTasks(tasks);
   }
   async upsertTask(task) {
+    if ((await this.withoutDeletedTasks([task])).length === 0) return null;
     const db = await this.database();
     const { _id, googleCalendarRemovedAt: _googleCalendarRemovedAt, ...fields } = task;
     task.updatedAt = Date.now();
@@ -265,12 +307,17 @@ var AutotaskDatabase = class {
       { $set: set, ...Object.keys(unset).length ? { $unset: unset } : {} },
       { upsert: true }
     );
+    if ((await this.withoutDeletedTasks([task])).length === 0) {
+      await db.collection("tasks").deleteOne({ id: task.id, userId: task.userId });
+      return null;
+    }
     return task;
   }
   async insertCalendarBriefings(tasks) {
-    if (!tasks.length) return 0;
+    const active = await this.withoutDeletedTasks(tasks);
+    if (!active.length) return 0;
     const db = await this.database();
-    const result = await db.collection("tasks").bulkWrite(tasks.map((task) => ({
+    const result = await db.collection("tasks").bulkWrite(active.map((task) => ({
       updateOne: {
         filter: { id: task.id },
         update: { $setOnInsert: task },
@@ -301,6 +348,7 @@ var AutotaskDatabase = class {
   }
   async claimTaskForExecution(id, userId) {
     const db = await this.database();
+    if (await this.isTaskDeleted(id, userId)) return { claimed: false, task: null };
     const tasks = db.collection("tasks");
     const now = Date.now();
     const claimed = await tasks.findOneAndUpdate({
@@ -312,13 +360,31 @@ var AutotaskDatabase = class {
         { status: "researching", updatedAt: { $lte: now - RESEARCH_LEASE_MS } }
       ]
     }, { $set: { status: "researching", updatedAt: now } }, { returnDocument: "after", projection: { _id: 0 } });
-    if (claimed) return { claimed: true, task: claimed };
+    if (claimed) return (await this.withoutDeletedTasks([claimed])).length ? { claimed: true, task: claimed } : { claimed: false, task: null };
     const existing = await tasks.findOne({ id }, { projection: { _id: 0 } });
-    return { claimed: !existing, task: existing?.userId === userId ? existing : null };
+    return { claimed: false, task: existing?.userId === userId ? existing : null };
   }
   async deleteTaskById(id, userId) {
     const db = await this.database();
-    return (await db.collection("tasks").deleteOne({ id, userId, googleCalendarRemovedAt: { $exists: false } })).deletedCount > 0;
+    const tasks = db.collection("tasks");
+    const deleted = db.collection("autotask_task_deletions");
+    const task = await this.getTaskById(id, userId);
+    const series = task && dailySeriesKey(task);
+    const cutoff = Math.min(Date.now(), task?.targetTime ?? Infinity);
+    if (series) {
+      await deleted.updateOne(
+        { _id: deletionKey(userId, "series", series) },
+        { $min: { from: cutoff } },
+        { upsert: true }
+      );
+    }
+    const candidates = series ? await tasks.find({ userId, recurrence: "daily", $or: [{ targetTime: { $gte: cutoff } }, { status: { $ne: "delivered" } }] }).toArray() : [];
+    const ids = [id, ...candidates.filter((candidate) => dailySeriesKey(candidate) === series).map((candidate) => candidate.id)];
+    await deleted.bulkWrite([...new Set(ids)].map((taskId) => ({
+      updateOne: { filter: { _id: deletionKey(userId, "task", taskId) }, update: { $setOnInsert: { from: 0 } }, upsert: true }
+    })));
+    const result = await tasks.deleteMany({ userId, id: { $in: ids } });
+    return result.deletedCount > 0;
   }
   async getUserSettings(userId) {
     const db = await this.database();
@@ -378,13 +444,13 @@ function sign(config, value) {
 }
 function seal(config, userId, token) {
   const iv = randomBytes2(12);
-  const cipher = createCipheriv("aes-256-gcm", createHash("sha256").update(config.secret).digest(), iv);
+  const cipher = createCipheriv("aes-256-gcm", createHash2("sha256").update(config.secret).digest(), iv);
   cipher.setAAD(Buffer.from(userId));
   return Buffer.concat([iv, cipher.update(token), cipher.final(), cipher.getAuthTag()]).toString("base64url");
 }
 function unseal(config, userId, credential) {
   const data = Buffer.from(credential, "base64url");
-  const decipher = createDecipheriv("aes-256-gcm", createHash("sha256").update(config.secret).digest(), data.subarray(0, 12));
+  const decipher = createDecipheriv("aes-256-gcm", createHash2("sha256").update(config.secret).digest(), data.subarray(0, 12));
   decipher.setAAD(Buffer.from(userId));
   decipher.setAuthTag(data.subarray(-16));
   return Buffer.concat([decipher.update(data.subarray(12, -16)), decipher.final()]).toString();
@@ -445,7 +511,7 @@ async function upcomingEvents(request, userId) {
       briefingTime
     });
     if (briefingTime === void 0 || !title) continue;
-    const id = "gcal_" + createHash("sha256").update(JSON.stringify([userId, event.id])).digest("hex");
+    const id = "gcal_" + createHash2("sha256").update(JSON.stringify([userId, event.id])).digest("hex");
     tasks.push({
       id,
       userId,
@@ -507,7 +573,7 @@ var handleGoogleCalendar = async ({ req, res, path, method, json, readBody: read
         scope,
         state,
         code_challenge_method: "S256",
-        code_challenge: createHash("sha256").update(verifier).digest("base64url")
+        code_challenge: createHash2("sha256").update(verifier).digest("base64url")
       }).toString();
       return json(res, 200, { ok: true, url: authorize.toString() });
     }
@@ -557,7 +623,7 @@ var handleGoogleCalendar = async ({ req, res, path, method, json, readBody: read
       const now = Date.now();
       const tasks = (await dbService.getTasksByUser(user.id)).filter((task) => !task.googleCalendarEventId && Number.isFinite(task.targetTime) && task.targetTime >= now && task.targetTime <= now + 30 * 864e5);
       for (const task of tasks) {
-        const id = createHash("sha256").update(user.id + ":" + task.id).digest("hex");
+        const id = createHash2("sha256").update(user.id + ":" + task.id).digest("hex");
         const event = {
           summary: task.title,
           start: { dateTime: new Date(task.targetTime).toISOString() },
@@ -893,6 +959,7 @@ function createAutotaskRoutes() {
         }
         task.updatedAt = task.updatedAt || Date.now();
         const saved = await dbService.upsertTask(task);
+        if (!saved) return json(res, 410, { ok: false, error: "This task was deleted." });
         return json(res, 200, { ok: true, task: saved });
       } catch (err) {
         return json(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -1015,11 +1082,15 @@ function createAutotaskRoutes() {
           return json(res, 202, { ok: true, pending: true });
         }
         if (taskId) {
+          if (await dbService.isTaskDeleted(taskId, user.id)) {
+            return json(res, 410, { ok: false, error: "This task was deleted." });
+          }
           const claim = await dbService.claimTaskForExecution(taskId, user.id);
           if (claim.task?.googleCalendarRemovedAt !== void 0) {
             return json(res, 410, { ok: false, error: "This Google Calendar event was removed." });
           }
-          if (!claim.claimed && claim.task) {
+          if (!claim.task) return json(res, 404, { ok: false, error: "This task is unavailable." });
+          if (!claim.claimed) {
             if ((claim.task.status === "ready" || claim.task.status === "delivered") && claim.task.result) {
               return json(res, 200, {
                 ok: true,
@@ -1239,18 +1310,8 @@ ${r.snippet}`).join("\n\n") : "- No web sources were available for this briefing
           }
           if (taskId && user && finalResult?.ok) {
             try {
-              const existingRecord = await dbService.getTaskById(taskId, user.id);
-              const taskRecord = existingRecord || {
-                id: taskId,
-                userId: user.id,
-                title: prompt.slice(0, 40),
-                prompt,
-                targetTime: Date.now(),
-                recurrence: "once",
-                status: "ready",
-                createdAt: Date.now(),
-                updatedAt: Date.now()
-              };
+              const taskRecord = await dbService.getTaskById(taskId, user.id);
+              if (!taskRecord) return { ok: false, error: "This task is unavailable." };
               const isLateOrDue = Date.now() >= taskRecord.targetTime;
               taskRecord.status = isLateOrDue ? "delivered" : "ready";
               taskRecord.readyAt = Date.now();
@@ -1283,6 +1344,9 @@ ${r.snippet}`).join("\n\n") : "- No web sources were available for this briefing
           inFlightExecutions.set(executionKey, taskExecutionPromise);
           try {
             const resultData = await taskExecutionPromise;
+            if (await dbService.isTaskDeleted(taskId, user.id)) {
+              return json(res, 410, { ok: false, error: "This task was deleted." });
+            }
             return json(res, 200, resultData);
           } catch (error) {
             const task = await dbService.getTaskById(taskId, user.id);
@@ -1323,7 +1387,7 @@ async function runServerTaskWorker() {
         task.status = "delivered";
         task.deliveredAt = now;
         task.updatedAt = now;
-        await dbService.upsertTask(task);
+        if (!await dbService.upsertTask(task)) continue;
         delivered++;
         if (task.recurrence === "daily") {
           let nextTarget = task.targetTime + 24 * 60 * 60 * 1e3;
@@ -1337,6 +1401,7 @@ async function runServerTaskWorker() {
             prompt: task.prompt,
             targetTime: nextTarget,
             recurrence: "daily",
+            seriesId: task.seriesId,
             engine: task.engine,
             model: task.model,
             status: "queued",
@@ -1476,7 +1541,7 @@ ${r.snippet}`).join("\n\n") : "- No web sources were available for this briefing
           task.error = void 0;
           task.retryCount = 0;
           task.nextRetryAt = void 0;
-          await dbService.upsertTask(task);
+          if (!await dbService.upsertTask(task)) continue;
           researched++;
           if (isLateOrDue && task.recurrence === "daily") {
             let nextTarget = task.targetTime + 24 * 60 * 60 * 1e3;
@@ -1490,6 +1555,7 @@ ${r.snippet}`).join("\n\n") : "- No web sources were available for this briefing
               prompt: task.prompt,
               targetTime: nextTarget,
               recurrence: "daily",
+              seriesId: task.seriesId,
               engine: task.engine,
               model: task.model,
               status: "queued",

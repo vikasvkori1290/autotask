@@ -1,6 +1,7 @@
 import { MongoClient, MongoServerError, type Db } from "mongodb";
 import { initializeAutotaskSchema } from "./autotask-schema.ts";
-import { scryptSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { dailySeriesKey } from "../shared/autotask-series.ts";
+import { createHash, scryptSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -46,6 +47,7 @@ export interface DbTask {
   prompt: string;
   targetTime: number;
   recurrence: "once" | "daily";
+  seriesId?: string;
   engine?: "nvidia" | "opencode";
   model?: string;
   status: "queued" | "researching" | "ready" | "delivered" | "failed";
@@ -73,6 +75,12 @@ export interface DbUserSettings {
 
 const RESEARCH_LEASE_MS = 90_000;
 const RETRY_CONNECTION_MS = 15_000;
+
+type TaskDeletion = { _id: string; from: number };
+
+function deletionKey(userId: string, kind: "task" | "series", value: string): string {
+  return createHash("sha256").update(JSON.stringify([userId, kind, value])).digest("hex");
+}
 
 class AutotaskDatabase {
   private db: Db | null = null;
@@ -192,7 +200,32 @@ class AutotaskDatabase {
 
   public async getTasksByUser(userId: string, includeRemoved = false): Promise<DbTask[]> {
     const db = await this.database();
-    return db.collection<DbTask>("tasks").find({ userId, ...(includeRemoved ? {} : { googleCalendarRemovedAt: { $exists: false } }) }, { projection: { _id: 0 } }).toArray();
+    const tasks = await db.collection<DbTask>("tasks").find({ userId, ...(includeRemoved ? {} : { googleCalendarRemovedAt: { $exists: false } }) }, { projection: { _id: 0 } }).toArray();
+    return this.withoutDeletedTasks(tasks);
+  }
+
+  private async withoutDeletedTasks(tasks: DbTask[]): Promise<DbTask[]> {
+    if (tasks.length === 0) return tasks;
+    const db = await this.database();
+    const entries = tasks.map((task) => {
+      const series = dailySeriesKey(task);
+      return { task, idKey: deletionKey(task.userId, "task", task.id),
+        seriesKey: series ? deletionKey(task.userId, "series", series) : undefined };
+    });
+    const keys = [...new Set(entries.flatMap(({ idKey, seriesKey }) => seriesKey ? [idKey, seriesKey] : [idKey]))];
+    const markers = await db.collection<TaskDeletion>("autotask_task_deletions").find({ _id: { $in: keys } }).toArray();
+    const cutoffs = new Map(markers.map(({ _id, from }) => [_id, from]));
+    return entries.filter(({ task, idKey, seriesKey }) =>
+      !cutoffs.has(idKey) && (!seriesKey || !cutoffs.has(seriesKey) ||
+        (task.status === "delivered" && task.targetTime < cutoffs.get(seriesKey)!))
+    ).map(({ task }) => task);
+  }
+
+  public async isTaskDeleted(id: string, userId: string): Promise<boolean> {
+    const db = await this.database();
+    if (await db.collection<TaskDeletion>("autotask_task_deletions").findOne({ _id: deletionKey(userId, "task", id) })) return true;
+    const existing = await this.getTaskById(id, userId);
+    return existing !== null && (await this.withoutDeletedTasks([existing])).length === 0;
   }
 
   public async getTaskById(id: string, userId: string): Promise<DbTask | null> {
@@ -204,7 +237,7 @@ class AutotaskDatabase {
     const db = await this.database();
     const now = Date.now();
     const targetTime = { $lte: now + leadTimeMs };
-    return db.collection<DbTask>("tasks").find({
+    const tasks = await db.collection<DbTask>("tasks").find({
       googleCalendarRemovedAt: { $exists: false },
       $or: [
         {
@@ -215,9 +248,11 @@ class AutotaskDatabase {
         { status: "ready", targetTime: { $lte: now } },
       ],
     }, { projection: { _id: 0 } }).sort({ targetTime: 1 }).toArray();
+    return this.withoutDeletedTasks(tasks);
   }
 
-  public async upsertTask(task: DbTask): Promise<DbTask> {
+  public async upsertTask(task: DbTask): Promise<DbTask | null> {
+    if ((await this.withoutDeletedTasks([task])).length === 0) return null;
     const db = await this.database();
     const { _id, googleCalendarRemovedAt: _googleCalendarRemovedAt, ...fields } = task as DbTask & { _id?: unknown };
     task.updatedAt = Date.now();
@@ -228,13 +263,18 @@ class AutotaskDatabase {
       { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) },
       { upsert: true },
     );
+    if ((await this.withoutDeletedTasks([task])).length === 0) {
+      await db.collection<DbTask>("tasks").deleteOne({ id: task.id, userId: task.userId });
+      return null;
+    }
     return task;
   }
 
   public async insertCalendarBriefings(tasks: DbTask[]): Promise<number> {
-    if (!tasks.length) return 0;
+    const active = await this.withoutDeletedTasks(tasks);
+    if (!active.length) return 0;
     const db = await this.database();
-    const result = await db.collection<DbTask>("tasks").bulkWrite(tasks.map((task) => ({
+    const result = await db.collection<DbTask>("tasks").bulkWrite(active.map((task) => ({
       updateOne: {
         filter: { id: task.id },
         update: { $setOnInsert: task },
@@ -265,6 +305,7 @@ class AutotaskDatabase {
 
   public async claimTaskForExecution(id: string, userId: string): Promise<{ claimed: boolean; task: DbTask | null }> {
     const db = await this.database();
+    if (await this.isTaskDeleted(id, userId)) return { claimed: false, task: null };
     const tasks = db.collection<DbTask>("tasks");
     const now = Date.now();
     const claimed = await tasks.findOneAndUpdate({
@@ -274,14 +315,30 @@ class AutotaskDatabase {
         { status: "researching", updatedAt: { $lte: now - RESEARCH_LEASE_MS } },
       ],
     }, { $set: { status: "researching", updatedAt: now } }, { returnDocument: "after", projection: { _id: 0 } });
-    if (claimed) return { claimed: true, task: claimed };
+    if (claimed) return (await this.withoutDeletedTasks([claimed])).length
+      ? { claimed: true, task: claimed } : { claimed: false, task: null };
     const existing = await tasks.findOne({ id }, { projection: { _id: 0 } });
-    return { claimed: !existing, task: existing?.userId === userId ? existing : null };
+    return { claimed: false, task: existing?.userId === userId ? existing : null };
   }
 
   public async deleteTaskById(id: string, userId: string): Promise<boolean> {
     const db = await this.database();
-    return (await db.collection<DbTask>("tasks").deleteOne({ id, userId, googleCalendarRemovedAt: { $exists: false } })).deletedCount > 0;
+    const tasks = db.collection<DbTask>("tasks");
+    const deleted = db.collection<TaskDeletion>("autotask_task_deletions");
+    const task = await this.getTaskById(id, userId);
+    const series = task && dailySeriesKey(task);
+    const cutoff = Math.min(Date.now(), task?.targetTime ?? Infinity);
+    if (series) {
+      await deleted.updateOne({ _id: deletionKey(userId, "series", series) },
+        { $min: { from: cutoff } }, { upsert: true });
+    }
+    const candidates = series ? await tasks.find({ userId, recurrence: "daily", $or: [{ targetTime: { $gte: cutoff } }, { status: { $ne: "delivered" } }] }).toArray() : [];
+    const ids = [id, ...candidates.filter((candidate) => dailySeriesKey(candidate) === series).map((candidate) => candidate.id)];
+    await deleted.bulkWrite([...new Set(ids)].map((taskId) => ({
+      updateOne: { filter: { _id: deletionKey(userId, "task", taskId) }, update: { $setOnInsert: { from: 0 } }, upsert: true },
+    })));
+    const result = await tasks.deleteMany({ userId, id: { $in: ids } });
+    return result.deletedCount > 0;
   }
 
   public async getUserSettings(userId: string): Promise<DbUserSettings | null> {

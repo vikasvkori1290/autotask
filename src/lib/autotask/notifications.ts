@@ -108,6 +108,23 @@ export async function sendTaskNotification(
   }
 }
 
+function deliveryNotificationId(taskId: string): number {
+  let hash = 0;
+  for (let i = 0; i < taskId.length; i++) {
+    hash = ((hash << 5) - hash + taskId.charCodeAt(i)) | 0;
+  }
+  return Math.abs(hash) || 1;
+}
+
+export async function cancelDeliveryNotifications(taskIds: string[]): Promise<void> {
+  if (!Capacitor.isNativePlatform() || !taskIds.length) return;
+  try {
+    await LocalNotifications.cancel({ notifications: taskIds.map((id) => ({ id: deliveryNotificationId(id) })) });
+  } catch (error) {
+    console.error("[Notifications] Failed to cancel scheduled deliveries:", error);
+  }
+}
+
 /**
  * Pre-schedules a native alarm notification on mobile for the exact delivery time
  * so the phone OS will fire the banner/sound even if the app has been closed all day.
@@ -120,12 +137,7 @@ export async function scheduleDeliveryNotification(task: AutoTask): Promise<void
         hour: "2-digit",
         minute: "2-digit",
       });
-      let hash = 0;
-      for (let i = 0; i < task.id.length; i++) {
-        hash = (hash << 5) - hash + task.id.charCodeAt(i);
-        hash |= 0;
-      }
-      const notifId = Math.abs(hash) || Math.floor(Math.random() * 2000000000);
+      const notifId = deliveryNotificationId(task.id);
 
       // Ensure high-priority notification channel is created for Android 8.0-15
       await LocalNotifications.createChannel({

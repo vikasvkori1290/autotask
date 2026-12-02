@@ -151,7 +151,7 @@ export function TaskResultPageView({ task, onBack, onDelete }: TaskResultPageVie
             type="button"
             onClick={() => onDelete(task.id)}
             className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl border border-transparent hover:border-rose-200 text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition active:scale-95 flex items-center gap-1.5 text-xs font-medium"
-            title="Delete task"
+            title={task.recurrence === "daily" ? "Delete task and stop daily repeats" : "Delete task"}
           >
             <Trash2 className="size-3.5" />
             <span className="hidden sm:inline">Delete</span>

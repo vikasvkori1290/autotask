@@ -45,6 +45,11 @@ interface CalendarWorkspaceProps {
 
 type ViewMode = "week" | "day" | "agenda" | "today-tasks";
 
+const HOUR_HEIGHT = 64;
+const TASK_CARD_HEIGHT = 76;
+const TASK_CARD_GAP = 6;
+const TASK_TIME_STRIP_HEIGHT = 26;
+
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 const DAYS_OF_WEEK = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -89,14 +94,6 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, [viewMode]);
-
-  // Auto-scroll to near current hour on mount
-  useEffect(() => {
-    if (scrollContainerRef.current) {
-      const currentHour = new Date().getHours();
-      scrollContainerRef.current.scrollTop = Math.max(0, (currentHour - 2) * 64);
-    }
-  }, [viewMode, currentDate]);
 
   // Update current time line every 30s
   useEffect(() => {
@@ -269,18 +266,38 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
     return tasks.filter((t) => t.targetTime >= start && t.targetTime <= end).length;
   }, [tasks]);
 
-  // Group tasks by Day for timeline grid
-  const tasksByDay = useMemo(() => {
-    const map = new Map<string, AutoTask[]>();
-    for (const task of tasks) {
-      const d = new Date(task.targetTime);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-      const list = map.get(key) || [];
-      list.push(task);
-      map.set(key, list);
-    }
-    return map;
-  }, [tasks]);
+  const timeline = useMemo(() => {
+    const hourHeights = HOURS.map(() => HOUR_HEIGHT);
+    const days = displayedDays.map((date) => {
+      const hours = HOURS.map((): { task: AutoTask; top: number }[] => []);
+      const dayTasks = tasks.filter(({ targetTime }) => new Date(targetTime).toDateString() === date.toDateString())
+        .sort((a, b) => a.targetTime - b.targetTime || a.id.localeCompare(b.id));
+      for (const task of dayTasks) {
+        const target = new Date(task.targetTime);
+        const hour = target.getHours();
+        const cards = hours[hour];
+        const previous = cards.at(-1);
+        const minuteOffset = target.getMinutes() / 60 * HOUR_HEIGHT;
+        const top = previous ? Math.max(minuteOffset, previous.top + TASK_TIME_STRIP_HEIGHT) : minuteOffset;
+        cards.push({ task, top });
+        hourHeights[hour] = Math.max(hourHeights[hour], top + TASK_CARD_HEIGHT + TASK_CARD_GAP);
+      }
+      return { date, hours };
+    });
+    let offset = 0;
+    const hourOffsets = hourHeights.map((height) => {
+      const top = offset;
+      offset += height;
+      return top;
+    });
+    return { days, hourHeights, hourOffsets };
+  }, [displayedDays, tasks]);
+
+  const scrollHour = Math.max(0, new Date().getHours() - 2);
+  const initialScrollTop = timeline.hourOffsets[scrollHour];
+  useEffect(() => {
+    if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = initialScrollTop;
+  }, [initialScrollTop, viewMode, currentDate]);
 
   // Group tasks for Agenda View sorted by target time
   const agendaGrouped = useMemo(() => {
@@ -355,8 +372,8 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
       ) : (
         <>
           {/* Subtle background ambient tint */}
-          <div className="absolute top-0 right-1/4 w-[500px] h-[300px] bg-indigo-500/[0.03] blur-[120px] rounded-full pointer-events-none" />
-          <div className="absolute bottom-0 left-1/4 w-[500px] h-[300px] bg-emerald-500/[0.03] blur-[120px] rounded-full pointer-events-none" />
+          <div className="absolute top-0 right-1/4 w-125 h-75 bg-indigo-500/3 blur-[120px] rounded-full pointer-events-none" />
+          <div className="absolute bottom-0 left-1/4 w-125 h-75 bg-emerald-500/3 blur-[120px] rounded-full pointer-events-none" />
 
           {/* TOP APP BAR */}
           <header className="relative z-30 shrink-0 border-b border-slate-200/90 autotask-glass px-3 sm:px-6 pt-[max(env(safe-area-inset-top,0px),2.5rem)] pb-2 sm:py-3 flex items-center justify-between gap-2 shadow-xs">
@@ -364,7 +381,7 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
             <div className="flex items-center gap-2 sm:gap-4 min-w-0">
               {/* Brand Mark */}
               <div className="flex items-center gap-2 shrink-0">
-                <div className="size-8 sm:size-9 rounded-xl sm:rounded-2xl bg-gradient-to-tr from-indigo-600 to-indigo-500 flex items-center justify-center shadow-xs text-white">
+                <div className="size-8 sm:size-9 rounded-xl sm:rounded-2xl bg-linear-to-tr from-indigo-600 to-indigo-500 flex items-center justify-center shadow-xs text-white">
                   <Sparkles className="size-4" />
                 </div>
                 <div>
@@ -381,7 +398,7 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
                 </div>
               </div>
 
-              <div className="h-5 w-[1px] bg-slate-200 hidden sm:block shrink-0" />
+              <div className="h-5 w-px bg-slate-200 hidden sm:block shrink-0" />
 
               {/* Desktop Date controls */}
               <div className="hidden sm:flex items-center gap-2">
@@ -672,7 +689,7 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
                       }`}>
                         {group.dateLabel}
                       </span>
-                      <div className="h-[1px] flex-1 bg-slate-200" />
+                      <div className="h-px flex-1 bg-slate-200" />
                     </div>
 
                     <div className="space-y-2.5">
@@ -805,7 +822,7 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
               {/* Hour Labels */}
               <div className="w-12 sm:w-16 shrink-0 border-r border-slate-200 text-right pr-2 sm:pr-3 select-none bg-slate-50/50">
                 {HOURS.map((hour) => (
-                  <div key={hour} className="h-16 -mt-2.5 text-[10px] sm:text-[11px] font-medium text-slate-400 font-mono">
+                  <div key={hour} style={{ height: timeline.hourHeights[hour] }} className="pt-1 text-[10px] sm:text-[11px] font-medium text-slate-400 font-mono">
                     {hour === 0 ? "12 AM" : hour < 12 ? `${hour} AM` : hour === 12 ? "12 PM" : `${hour - 12} PM`}
                   </div>
                 ))}
@@ -813,29 +830,27 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
 
               {/* Day Columns */}
               <div className="flex-1 flex relative">
-                {displayedDays.map((date, colIdx) => {
-                  const dayKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-                  const dayTasks = tasksByDay.get(dayKey) || [];
+                {timeline.days.map(({ date, hours }, colIdx) => {
                   const isCurrentDay = isToday(date);
 
                   return (
                     <div
                       key={colIdx}
-                      className={`flex-1 relative border-l border-slate-100 ${
-                        isCurrentDay ? "bg-indigo-50/[0.12]" : ""
+                      className={`min-w-0 flex-1 relative border-l border-slate-100 ${
+                        isCurrentDay ? "bg-indigo-50/12" : ""
                       }`}
                     >
                       {/* Current Time Indicator Line */}
                       {isCurrentDay && (
                         <div
                           style={{
-                            top: `${currentTime.getHours() * 64 + (currentTime.getMinutes() / 60) * 64}px`,
+                            top: `${timeline.hourOffsets[currentTime.getHours()] + currentTime.getMinutes() / 60 * HOUR_HEIGHT}px`,
                           }}
                           className="absolute left-0 right-0 z-20 pointer-events-none flex items-center"
                         >
                           <div className="size-2.5 -ml-1 rounded-full bg-rose-500 shadow-sm animate-ping absolute" />
                           <div className="size-2.5 -ml-1 rounded-full bg-rose-500 shadow-sm relative" />
-                          <div className="h-[2px] w-full bg-rose-500/80" />
+                          <div className="h-0.5 w-full bg-rose-500/80" />
                         </div>
                       )}
 
@@ -848,7 +863,8 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
                             setCreateModalHour(hour);
                             setIsCreateOpen(true);
                           }}
-                          className="h-16 border-b border-slate-100 hover:bg-indigo-50/20 transition cursor-pointer group relative"
+                          style={{ height: timeline.hourHeights[hour] }}
+                          className="border-b border-slate-100 hover:bg-indigo-50/20 transition cursor-pointer group relative"
                         >
                           <span className="hidden group-hover:inline-block absolute top-1 left-2 text-[10px] text-indigo-600 font-semibold">
                             + Schedule
@@ -857,28 +873,38 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
                       ))}
 
                       {/* Render Scheduled Tasks on this day */}
-                      {dayTasks.map((task) => {
+                      {hours.flatMap((cards, hour) => cards.map(({ task, top }, index) => {
+                        const next = cards[index + 1];
+                        const covered = next && next.top < top + TASK_CARD_HEIGHT;
                         const target = new Date(task.targetTime);
-                        const topOffset = target.getHours() * 64 + (target.getMinutes() / 60) * 64;
                         const isOpencode = (task.engine || task.result?.engine) === "opencode";
 
                         const statusStyle = {
-                          queued: "bg-amber-50/95 border-amber-200 text-amber-900 shadow-xs",
-                          researching: "bg-blue-50/95 border-blue-200 text-blue-900 shadow-xs",
-                          ready: "bg-emerald-50/95 border-emerald-300 text-emerald-950 shadow-xs",
-                          delivered: "bg-purple-50/95 border-purple-300 text-purple-950 shadow-xs",
-                          failed: "bg-rose-50/95 border-rose-200 text-rose-900 shadow-xs",
+                          queued: "bg-amber-50 border-amber-200 text-amber-900 shadow-xs",
+                          researching: "bg-blue-50 border-blue-200 text-blue-900 shadow-xs",
+                          ready: "bg-emerald-50 border-emerald-300 text-emerald-950 shadow-xs",
+                          delivered: "bg-purple-50 border-purple-300 text-purple-950 shadow-xs",
+                          failed: "bg-rose-50 border-rose-200 text-rose-900 shadow-xs",
                         }[task.status];
 
                         return (
                           <div
                             key={task.id}
-                            style={{ top: `${topOffset}px` }}
+                            style={{ top: timeline.hourOffsets[hour] + top, height: TASK_CARD_HEIGHT }}
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`${target.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, ${task.prompt}`}
+                            onKeyDown={(event) => {
+                              if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                setSelectedTask(task);
+                              }
+                            }}
                             onClick={(e) => {
                               e.stopPropagation();
                               setSelectedTask(task);
                             }}
-                            className={`absolute left-1 right-1 min-h-[54px] rounded-2xl p-2.5 border shadow-sm backdrop-blur-md cursor-pointer transition hover:scale-[1.01] hover:shadow-md hover:z-30 ${statusStyle}`}
+                            className={`group/card absolute left-1 right-1 overflow-hidden rounded-2xl p-2 border shadow-sm cursor-pointer transition-shadow hover:shadow-md hover:z-30 focus-visible:z-30 ${statusStyle}`}
                           >
                             <div className="flex items-center justify-between gap-1 mb-1">
                               <span className="text-[10px] font-bold uppercase tracking-wider flex items-center gap-1">
@@ -904,15 +930,17 @@ export function CalendarWorkspace({ user, onSignOut }: CalendarWorkspaceProps) {
                               </div>
                             </div>
 
-                            <div className="text-xs font-semibold line-clamp-1 leading-snug">{task.prompt}</div>
+                            <div className={covered ? "invisible group-hover/card:visible group-focus-visible/card:visible" : undefined}>
+                              <div className="text-xs font-semibold line-clamp-1 leading-snug">{task.prompt}</div>
 
-                            <div className="text-[10px] text-slate-500 mt-1 flex items-center justify-between">
-                              <span className="capitalize">{task.status === "ready" ? "Ready for delivery" : task.status}</span>
-                              <span className="font-semibold underline opacity-80 hover:opacity-100">Review</span>
+                              <div className="text-[10px] text-slate-500 mt-1 flex items-center justify-between">
+                                <span className="capitalize">{task.status === "ready" ? "Ready for delivery" : task.status}</span>
+                                <span className="font-semibold underline opacity-80 hover:opacity-100">Review</span>
+                              </div>
                             </div>
                           </div>
                         );
-                      })}
+                      }))}
                     </div>
                   );
                 })}

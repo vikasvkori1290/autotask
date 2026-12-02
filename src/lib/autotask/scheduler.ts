@@ -3,8 +3,9 @@ import {
   getNvidiaModel,
   setNvidiaModel,
 } from "./settings.ts";
-import { sendTaskNotification, scheduleDeliveryNotification } from "./notifications.ts";
+import { cancelDeliveryNotifications, sendTaskNotification, scheduleDeliveryNotification } from "./notifications.ts";
 import { getSessionToken, getCurrentUser } from "./auth.ts";
+import { dailySeriesKey } from "../../../shared/autotask-series.ts";
 import { autotaskFetch } from "./api.ts";
 
 export interface SearchSource {
@@ -29,6 +30,7 @@ export interface AutoTask {
   prompt: string;
   targetTime: number; // Unix timestamp in ms
   recurrence: "once" | "daily";
+  seriesId?: string;
   engine?: "nvidia" | "opencode";
   model?: string;
   status: "queued" | "researching" | "ready" | "delivered" | "failed";
@@ -47,6 +49,7 @@ export interface AutoTask {
 
 const TASKS_STORAGE = "autotask_calendar_tasks";
 const DELETED_IDS_STORAGE = "autotask_deleted_ids";
+let deletionVersion = 0;
 
 // =============================================
 // LOCAL STORAGE LAYER (offline cache)
@@ -126,6 +129,7 @@ export async function syncTasksWithServer(): Promise<AutoTask[]> {
   try {
     const localTasks = getTasks();
     const deletedIds = getDeletedIds();
+    const syncDeletionVersion = deletionVersion;
 
     const res = await autotaskFetch("/api/autotask/tasks/sync", {
       method: "POST",
@@ -139,6 +143,9 @@ export async function syncTasksWithServer(): Promise<AutoTask[]> {
     if (res.ok) {
       const data = await res.json();
       if (data.ok && Array.isArray(data.tasks) && getSessionToken() === token) {
+        if (syncDeletionVersion !== deletionVersion) return getTasks();
+        const retained = new Set(data.tasks.map((task: AutoTask) => task.id));
+        void cancelDeliveryNotifications(localTasks.filter((task) => !retained.has(task.id)).map((task) => task.id));
         saveTasks(data.tasks);
         clearDeletedIds();
         return data.tasks;
@@ -190,8 +197,7 @@ async function pushDeleteToServer(taskId: string): Promise<void> {
       headers: getAuthHeaders(),
     });
   } catch {
-    // Track deletion for next sync
-    addDeletedId(taskId);
+    // The pending deletion will be retried during sync.
   }
 }
 
@@ -211,8 +217,10 @@ export function addTask(
   const title = customTitle || (cleanPrompt.length > 40 ? cleanPrompt.slice(0, 37) + "..." : cleanPrompt);
   const user = getCurrentUser();
 
+  const id = "task_" + Math.random().toString(36).slice(2, 10);
   const newTask: AutoTask = {
-    id: "task_" + Math.random().toString(36).slice(2, 10),
+    id,
+    seriesId: recurrence === "daily" ? id : undefined,
     userId: user?.id,
     title,
     prompt: cleanPrompt,
@@ -239,8 +247,17 @@ export function addTask(
 }
 
 export function deleteTask(id: string): void {
-  const current = getTasks().filter((t) => t.id !== id);
-  saveTasks(current);
+  const tasks = getTasks();
+  const selected = tasks.find((task) => task.id === id);
+  const series = selected && dailySeriesKey(selected);
+  const cutoff = Math.min(Date.now(), selected?.targetTime ?? Infinity);
+  deletionVersion++;
+  addDeletedId(id);
+  const removed = new Set(tasks.filter((task) => task.id === id ||
+    (series && dailySeriesKey(task) === series && (task.status !== "delivered" || task.targetTime >= cutoff)))
+    .map((task) => task.id));
+  saveTasks(tasks.filter((task) => !removed.has(task.id)));
+  void cancelDeliveryNotifications([...removed]);
 
   // Async push to server
   void pushDeleteToServer(id);
@@ -353,6 +370,7 @@ export function startBackgroundRunner(onUpdate: (tasks: AutoTask[]) => void): ()
             prompt: task.prompt,
             targetTime: nextTarget,
             recurrence: "daily",
+            seriesId: task.seriesId,
             engine: task.engine,
             model: task.model,
             status: "queued",
@@ -496,6 +514,7 @@ export function startBackgroundRunner(onUpdate: (tasks: AutoTask[]) => void): ()
                 prompt: target.prompt,
                 targetTime: nextTarget,
                 recurrence: "daily",
+                seriesId: target.seriesId,
                 engine: target.engine,
                 model: target.model,
                 status: "queued",
